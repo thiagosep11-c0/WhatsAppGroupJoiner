@@ -31,6 +31,7 @@ class GroupJoinerService : AccessibilityService() {
     private var captionState = -1      // legenda na prévia: -1 = ainda não lida, 0 = não deu para ler, 1 = igual ao texto, 2 = vazia,
                                        // 3 = apagada (não conferia com o texto)
     private var captionClears = 0      // tentativas de apagar uma legenda que não conferia com o texto
+    private var captionLooks = 0       // olhadas a mais na prévia esperando o texto aparecer na legenda
     private var draftToClear = false   // pode ter ficado texto nosso no campo do chat sem enviar: ao sair do grupo, apaga
     private var humanTyping = true
     private var typingWpm = 70
@@ -873,12 +874,13 @@ class GroupJoinerService : AccessibilityService() {
 
     // ---------------- Texto como LEGENDA da foto (texto primeiro, foto depois) ----------------
     // 1) O texto é escrito no campo do chat com os passos conferidos de sempre (inclusive @todos), mas NÃO vai: o app não toca
-    //    em Enviar. 2) A foto entra pelo teclado do On Groups; o WhatsApp abre a prévia levando o texto do campo para a legenda.
-    // 3) Na prévia o app lê a legenda: igual ao texto = segue; vazia = segue (o texto deve ter ficado no campo do chat); diferente
-    //    do texto (cortada, por exemplo) = apaga a legenda, porque nunca sai um texto diferente do programado. 4) Toca no Enviar da
-    //    prévia e confere que voltou ao chat. 5) Confere o campo do chat: vazio = o texto foi junto com a foto (pronto); com o texto
-    //    = o WhatsApp não levou para a legenda, então o texto vai logo depois da foto; vazio mas sem o texto na foto (legenda vazia
-    //    ou apagada) = escreve o texto de novo e manda logo depois da foto. Assim o grupo sempre recebe a foto e o texto, uma vez só.
+    //    em Enviar. 2) A foto entra pelo teclado do On Groups; o WhatsApp abre a prévia levando o texto do campo para a legenda
+    //    (e, ao enviar, tira o texto do campo do chat). 3) Na prévia o app lê a legenda (esperando uns segundos, porque o WhatsApp
+    //    pode pôr o texto um instante depois de abrir a prévia): igual ao texto = segue; vazia ou sem campo = segue; diferente do
+    //    texto (cortada, por exemplo) = apaga a legenda, porque nunca sai um texto diferente do programado. 4) Toca no Enviar da
+    //    prévia e confere que voltou ao chat. 5) O texto só vai DE NOVO, separado, quando há certeza de que não foi na foto: a
+    //    legenda foi apagada pelo app, ou o texto continua no campo do chat e não apareceu nem na legenda nem na mensagem nova do
+    //    chat. Campo do chat vazio = o WhatsApp levou o texto para a legenda: pronto, sem repetir.
 
     // Depois da foto (prévia fechada, de volta ao chat): o que fazer com o texto
     private fun captionAfter(n: Int) {
@@ -896,32 +898,88 @@ class GroupJoinerService : AccessibilityService() {
         val vazio = !found || hint || stripAll(cur).isEmpty()
         val igual = found && !hint && matchesExpected(cur)
         val rodizio = PhotoStore.modeText(applicationContext)
+        // a legenda pode ter ido mesmo quando não deu para ler na prévia: confere a mensagem mais nova do chat
+        val noChat = captionState != 1 && captionState != 3 && newestBubbleHasText()
         when {
-            captionState == 1 -> {
-                // a legenda tinha o texto: foi tudo numa mensagem só. Se o WhatsApp deixou uma cópia no campo, apaga (não manda de novo)
+            captionState == 3 -> {
+                // a legenda foi apagada pelo app (não conferia com o texto): a foto foi sem o texto, então o texto vai agora
+                if (igual) {
+                    RunLog.add(applicationContext, "📷 Foto enviada sem legenda: mando o texto logo depois (rodízio $rodizio)")
+                    armTextTimeout()
+                    scheduleTyping(dBeforeSend()) { typingSend(1) }
+                } else {
+                    if (!vazio) withInputField { setInputText(it, "") }
+                    RunLog.add(applicationContext, "📷 Foto enviada sem legenda: escrevo o texto de novo e mando logo depois (rodízio $rodizio)")
+                    undoMentionCount()
+                    scheduleTyping(jit(900L)) { startHumanTyping() }
+                }
+            }
+            captionState == 1 || noChat -> {
+                // o texto foi na legenda: tudo numa mensagem só. Se o WhatsApp deixou uma cópia no campo, apaga (não manda de novo)
                 if (!vazio) withInputField { setInputText(it, "") }
-                captionDone("📷 Foto enviada com o texto na legenda (rodízio $rodizio)")
+                captionDone("📷 Foto enviada com o texto na legenda" + (if (captionState != 1) " (conferido no chat)" else "") + " (rodízio $rodizio)")
             }
             igual -> {
-                // o texto continua no campo: o WhatsApp não levou para a legenda. Vai agora, logo depois da foto
+                // o texto continua no campo e não apareceu na legenda nem no chat: o WhatsApp não levou. Vai agora, logo depois da foto
                 RunLog.add(applicationContext, "⚠ O WhatsApp não levou o texto para a legenda: mando o texto logo depois da foto (rodízio $rodizio)")
                 armTextTimeout()
                 scheduleTyping(dBeforeSend()) { typingSend(1) }
             }
-            captionState == 0 && vazio -> {
-                // não deu para ler a legenda, mas o campo do chat esvaziou: o WhatsApp levou o texto junto com a foto
+            else -> {
+                // o campo do chat esvaziou: o WhatsApp levou o texto para a legenda. Pronto, sem mandar de novo
+                if (!vazio) withInputField { setInputText(it, "") }
                 captionDone(
-                    "📷 Foto enviada; o campo do chat esvaziou, então o texto foi junto na legenda (rodízio $rodizio)" +
+                    "📷 Foto enviada; o campo do chat esvaziou, então o texto foi junto na legenda (não mando de novo) (rodízio $rodizio)" +
                         (if (!found) ". Não consegui ler o campo do chat: confira no grupo" else "")
                 )
             }
-            else -> {
-                // o texto não foi na foto (legenda vazia, apagada ou sobrou outro texto no campo): escreve de novo e manda logo depois
-                if (!vazio) withInputField { setInputText(it, "") }
-                RunLog.add(applicationContext, "⚠ O texto não foi na legenda da foto: escrevo de novo e mando logo depois da foto (rodízio $rodizio)")
-                undoMentionCount()
-                scheduleTyping(jit(900L)) { startHumanTyping() }
+        }
+    }
+
+    // A mensagem mais nova do chat (a mais de baixo, logo acima do campo de digitar) começa com o texto programado? Serve para
+    // saber se o texto foi na legenda da foto mesmo quando não deu para ler a legenda na prévia. Só olha textos, nunca campos.
+    private fun newestBubbleHasText(): Boolean {
+        val root: AccessibilityNodeInfo? = try { rootInActiveWindow } catch (e: Exception) { null }
+        try {
+            if (root == null || !isTargetRoot(root)) return false
+            val exp = stripAll(expectedPlain)
+            if (exp.length < 6) return false
+            val k = minOf(40, exp.length)          // compara o começo (mensagem longa aparece cortada, com "Ler mais")
+            val minimo = minOf(15, exp.length)     // ignora textos curtos (hora, "Ler mais", datas)
+            val b = Rect()
+            var limite = Int.MAX_VALUE             // topo do campo de digitar: a mensagem mais nova fica acima dele
+            val campo = findEntryField(root)
+            if (campo != null) {
+                campo.getBoundsInScreen(b)
+                limite = b.top
+                safeRecycle(campo)
             }
+            var maisBaixo = -1
+            var bate = false
+            val q = ArrayDeque<AccessibilityNodeInfo>()
+            q.add(root)
+            var seen = 0
+            while (q.isNotEmpty() && seen < 1200) {
+                val n = q.removeFirst()
+                seen++
+                val cls = n.className?.toString() ?: ""
+                if (!n.isEditable && !cls.contains("EditText")) {
+                    val st = stripAll(n.text?.toString() ?: "")
+                    if (st.length >= minimo) {
+                        n.getBoundsInScreen(b)
+                        if (b.bottom <= limite + 4 && b.bottom > maisBaixo) {
+                            maisBaixo = b.bottom
+                            bate = st.length >= k && st.regionMatches(0, exp, 0, k)
+                        }
+                    }
+                }
+                for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(it) }
+            }
+            return bate
+        } catch (e: Exception) {
+            return false
+        } finally {
+            safeRecycle(root)
         }
     }
 
@@ -1070,6 +1128,7 @@ class GroupJoinerService : AccessibilityService() {
         imgBackSeen = 0
         captionState = -1   // texto na legenda: a legenda da prévia ainda não foi lida
         captionClears = 0
+        captionLooks = 0
         armImgTimeout()
         scheduleTyping(400L) { imgPrepare() }
     }
@@ -1286,6 +1345,14 @@ class GroupJoinerService : AccessibilityService() {
             PhotoStore.captionFails = 2
             RunLog.add(applicationContext, "⚠ Até o fim desta rodada a foto vai antes do texto (sem legenda)")
             imgFail("a legenda da prévia não confere com o texto e não consegui apagar")
+            return false
+        }
+        // o WhatsApp pode pôr o texto na legenda um instante depois de abrir a prévia: vazia (ou sem campo) olha de novo antes de
+        // decidir (até 4 olhadas a mais, ~3 s)
+        if (vazia && captionLooks < 4) {
+            captionLooks++
+            setStep("esperando o texto aparecer na legenda")
+            scheduleTyping(750L) { imgTick() }
             return false
         }
         return when {
