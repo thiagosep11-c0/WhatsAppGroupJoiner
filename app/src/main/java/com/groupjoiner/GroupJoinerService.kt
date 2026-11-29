@@ -23,11 +23,15 @@ class GroupJoinerService : AccessibilityService() {
     private var isSendingMessage = false
     private var isCheckingApproval = false
     private var messageToSend = ""
-    private var photoPlanned = false   // esta fase manda uma foto antes do texto em cada grupo
-    private var captionMode = false    // o texto vai como legenda da foto (escrito na prévia, antes de tocar em Enviar)
-    private var captionPending = false // a legenda está sendo escrita: quando tocar em Enviar, a foto também conta como enviada
-    private var captionTyping = false  // escrevendo na caixa de LEGENDA da prévia: os passos do texto usam essa caixa, não a do chat
-    private var captionSkip = false    // neste grupo a legenda não deu: a foto vai sem legenda e o texto logo depois, no chat
+    private var photoPlanned = false   // esta fase manda uma foto em cada grupo
+    // Texto como LEGENDA da foto: primeiro o app escreve o texto no campo do chat e só depois coloca a foto (pelo teclado do
+    // On Groups); o WhatsApp leva o texto que está no campo para a legenda da prévia e sai tudo numa mensagem só.
+    private var captionMode = false
+    private var textFirst = false      // neste grupo o texto vai (ou já foi) escrito no campo do chat ANTES da foto
+    private var captionState = -1      // legenda na prévia: -1 = ainda não lida, 0 = não deu para ler, 1 = igual ao texto, 2 = vazia,
+                                       // 3 = apagada (não conferia com o texto)
+    private var captionClears = 0      // tentativas de apagar uma legenda que não conferia com o texto
+    private var draftToClear = false   // pode ter ficado texto nosso no campo do chat sem enviar: ao sair do grupo, apaga
     private var humanTyping = true
     private var typingWpm = 70
     private var hasReturned = false
@@ -56,9 +60,10 @@ class GroupJoinerService : AccessibilityService() {
         cancelAll()
         if (waiting) {
             activeSeq = RunRuntime.groupSeq
-            captionPending = false        // grupo novo: nenhuma legenda em andamento
-            captionTyping = false
-            captionSkip = false
+            textFirst = false             // grupo novo: nada escrito, nenhuma legenda em andamento
+            captionState = -1
+            captionClears = 0
+            draftToClear = false
             RunRuntime.mentionNote = ""   // grupo novo: a marcação @todos começa do zero
             RunRuntime.step = "esperando o WhatsApp abrir o grupo"
             mentionTried = false
@@ -71,7 +76,8 @@ class GroupJoinerService : AccessibilityService() {
     }
 
     // human = digitar palavra por palavra (como gente); wpm = palavras por minuto; photo = mandar uma foto em cada grupo;
-    // caption = o texto vai como LEGENDA da foto (uma mensagem só); sem caption o texto vai logo depois da foto
+    // caption = o texto vai como LEGENDA da foto (texto escrito primeiro, foto depois: uma mensagem só); sem caption o texto
+    // vai logo depois da foto
     fun setMessageMode(message: String, human: Boolean = true, wpm: Int = 70, photo: Boolean = false, caption: Boolean = false) {
         isSendingMessage = true
         messageToSend = message
@@ -86,9 +92,8 @@ class GroupJoinerService : AccessibilityService() {
         messageToSend = ""
         photoPlanned = false
         captionMode = false
-        captionPending = false
-        captionTyping = false
-        captionSkip = false
+        textFirst = false
+        captionState = -1
         KeyboardBridge.pending = null
         imeRestore()   // se a rodada acabou no meio da foto, o teclado do usuário volta
         PhotoStore.cleanupLater(applicationContext, 20_000L)   // a última foto sai da galeria depois que o WhatsApp terminar com ela
@@ -228,6 +233,7 @@ class GroupJoinerService : AccessibilityService() {
             !f.composer && backs >= 2 -> finishExit(status, true)   // já está fora do chat (2 toques: o 1º pode só ter fechado o teclado)
             backs >= 5 -> finishExit(status, false)                 // 5 toques e ainda está no chat
             else -> {
+                if (draftToClear && f.composer) clearChatDraft()    // texto nosso que não saiu: não fica como rascunho no grupo
                 try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (e: Exception) {}
                 handler.postDelayed({ exitStep(status, backs + 1, 0) }, 900L)
             }
@@ -501,8 +507,14 @@ class GroupJoinerService : AccessibilityService() {
             // Com a digitação humana desligada os passos são curtos e o texto vai de uma vez; antes esse caminho mandava sair do chat
             // enquanto ainda tocava em Enviar, e a mensagem podia ficar só como rascunho.
             safeRecycle(inputNode)
-            // com foto: primeiro a foto (passos conferidos abaixo) e só depois o texto; sem foto, direto para o texto
-            if (photoPlanned && PhotoStore.supported() && !PhotoStore.alreadySent(photoKey())) startImageStep() else startHumanTyping()
+            // Com foto e texto na legenda: primeiro o texto no campo do chat (passos conferidos) e depois a foto, que leva o texto
+            // junto como legenda. Com foto sem legenda (ou se a legenda não deu 2 vezes nesta rodada): primeiro a foto e depois o
+            // texto. Sem foto (ou foto já enviada neste grupo): direto para o texto.
+            val fotoAqui = photoPlanned && PhotoStore.supported() && !PhotoStore.alreadySent(photoKey())
+            // sem o teclado do On Groups pronto a foto não sai: nem escreve o texto (a etapa da foto pausa com o motivo)
+            val tecladoPronto = Build.VERSION.SDK_INT >= 30 && KeyboardBridge.isEnabled(applicationContext)
+            textFirst = fotoAqui && captionMode && PhotoStore.captionFails < 2 && tecladoPronto
+            if (fotoAqui && !textFirst) startImageStep() else startHumanTyping()
             return "typing"
         } catch (e: Exception) {
             "not_found"
@@ -583,6 +595,7 @@ class GroupJoinerService : AccessibilityService() {
         val words = HumanTyping.splitWords(messageToSend)
         mentionTried = false
         mentionInvolved = false
+        draftToClear = true                    // até a mensagem sair, o que for escrito é apagado se o app sair do grupo
         expectedPlain = messageToSend.trim()   // o que o campo precisa ter na hora de enviar
         // O limite de 20 s do setWaiting() não serve para digitar: troca por um proporcional ao tamanho da mensagem
         timeoutRunnable?.let { handler.removeCallbacks(it) }
@@ -603,19 +616,7 @@ class GroupJoinerService : AccessibilityService() {
     }
 
     // Acha o campo de mensagem na tela atual (só no WhatsApp) e roda [block] nele.
-    // Escrevendo a legenda: o campo é a caixa de legenda da prévia da foto (nunca a caixa do chat que fica por trás).
     private fun withInputField(block: (AccessibilityNodeInfo) -> Unit): Boolean {
-        if (captionTyping) {
-            val legenda = findCaptionInput() ?: return false
-            return try {
-                block(legenda)
-                true
-            } catch (e: Exception) {
-                false
-            } finally {
-                safeRecycle(legenda)
-            }
-        }
         val root = rootInActiveWindow
         return try {
             val pkg = root?.packageName?.toString() ?: ""
@@ -656,10 +657,10 @@ class GroupJoinerService : AccessibilityService() {
     }
 
     private fun typingFocus(words: List<String>) {
-        setStep(if (captionTyping) "tocando na caixa de legenda" else "tocando no campo de mensagem")
+        setStep("tocando no campo de mensagem")
         val ok = withInputField { it.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
         if (!ok) {
-            if (captionTyping) captionTypingFailed("a caixa de legenda sumiu antes de eu começar a escrever") else safeFinish("retry_env")
+            safeFinish("retry_env")
             return
         }
         scheduleTyping(dFocus() + dWord(words[0])) {
@@ -757,42 +758,34 @@ class GroupJoinerService : AccessibilityService() {
             scheduleTyping(600L) { typingSend(attempt + 1) }
             return
         }
+        if (textFirst && !PhotoStore.alreadySent(photoKey())) {
+            // texto na legenda: o texto está escrito e conferido no campo do chat; NÃO toca em Enviar: agora vem a foto, e o
+            // WhatsApp leva este texto junto, como legenda (os passos da foto estão mais abaixo)
+            RunLog.add(applicationContext, "📝 Texto escrito e conferido no campo: agora coloco a foto (o texto vai junto, como legenda)")
+            startImageStep()
+            return
+        }
         typingSendClick(1)
     }
 
     private fun typingSendClick(n: Int) {
-        setStep(if (captionTyping) "tocando em Enviar (foto com legenda)" else "tocando em Enviar")
+        setStep("tocando em Enviar")
         var botao: AccessibilityNodeInfo? = null
         var tocou = false
-        var descricao = "-"
-        if (captionTyping) {
-            // legenda: o Enviar da PRÉVIA da foto (nunca o do chat que fica por trás)
-            val roots = mentionRoots()
-            try {
-                botao = scanImageScreen(roots).send
-                if (botao != null) tocou = clickWithAncestors(botao)
-                descricao = describeNode(botao)
-            } catch (e: Exception) {
-                tocou = false
-            } finally {
-                roots.forEach { safeRecycle(it) }
-            }
-        } else {
-            val root = rootInActiveWindow
-            if (root != null && isTargetRoot(root)) {
-                botao = findSendButton(root)
-                if (botao != null) tocou = botao.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            }
-            descricao = describeNode(botao)
-            safeRecycle(root)
+        val root = rootInActiveWindow
+        if (root != null && isTargetRoot(root)) {
+            botao = findSendButton(root)
+            if (botao != null) tocou = botao.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         }
+        val descricao = describeNode(botao)
+        safeRecycle(root)
         when {
             tocou -> {
                 if (n == 1) {
                     markSentNow() // anota na hora: se algo cair depois, o app não manda de novo nesse grupo
                     RunLog.add(applicationContext, "👆 Toquei em Enviar ($descricao)")
                 }
-                if (captionTyping) scheduleTyping(1_300L) { captionSendCheck(n, 1) } else scheduleTyping(1_100L) { typingSendCheck(n, 1) }
+                scheduleTyping(1_100L) { typingSendCheck(n, 1) }
             }
             n < 3 -> scheduleTyping(900L) { typingSendClick(n + 1) }
             else -> {
@@ -811,7 +804,10 @@ class GroupJoinerService : AccessibilityService() {
         }
         when {
             !found && checks < 2 -> scheduleTyping(700L) { typingSendCheck(n, checks + 1) }
-            !found || !ainda -> scheduleTyping(dStay()) { leaveChat("message_sent") }
+            !found || !ainda -> {
+                draftToClear = false   // a mensagem saiu: não há rascunho para apagar
+                scheduleTyping(dStay()) { leaveChat("message_sent") }
+            }
             n < 3 -> scheduleTyping(300L) { typingSendClick(n + 1) }   // a mensagem continua no campo: o toque não enviou
             else -> {
                 try {
@@ -827,228 +823,138 @@ class GroupJoinerService : AccessibilityService() {
 
     // Não conseguiu enviar (tela mudou / sem botão de enviar): apaga o que foi digitado para não deixar rascunho solto no grupo
     private fun clearDraftAndFinish() {
-        if (captionTyping) {
-            captionTypingFailed("não consegui escrever a legenda")
-            return
-        }
         try { withInputField { setInputText(it, "") } } catch (e: Exception) {}
-        safeFinish("retry_env")
+        safeFinish("retry_env")   // draftToClear continua ligado: na saída o campo do chat é conferido de novo
     }
 
-    // ---------------- Texto como LEGENDA da foto ----------------
-    // Na prévia da foto: acha a caixa de legenda (se ela só vira campo depois de um toque, toca nela), escreve o texto com os
-    // mesmos passos conferidos do chat (inclusive @todos), toca no Enviar da prévia e confere que a prévia fechou.
-    // Se a legenda não der (caixa não encontrada, texto não confere, Enviar sem efeito): apaga o que foi escrito, grava a tela no
-    // Registro e manda a foto SEM legenda e o texto logo depois, no chat (o jeito que já funcionava). Nunca trava o grupo por isso.
-
-    // A caixa de legenda: campo editável numa janela do WhatsApp SEM a caixa do chat (a prévia). Prefere o de id "caption" ou com
-    // a dica "legenda/caption"; senão o primeiro campo editável da prévia.
-    private fun findCaptionInput(): AccessibilityNodeInfo? {
-        val roots = mentionRoots()
+    // Saindo do grupo com texto nosso que não foi enviado (ex.: a foto falhou com o texto já escrito no campo): apaga o texto do
+    // campo do CHAT (o de id "entry"; nunca a legenda da prévia nem outro campo). Chamado nos passos da saída, antes do Voltar;
+    // com a prévia da foto ainda aberta o campo do chat não aparece e a limpeza fica para o passo seguinte.
+    private fun clearChatDraft() {
+        val root: AccessibilityNodeInfo? = try { rootInActiveWindow } catch (e: Exception) { null }
         try {
-            for (root in roots) {
-                val achado = captionFieldIn(root, editable = true)
-                if (achado != null) return achado
+            if (root == null || !isTargetRoot(root)) return
+            val entry = findEntryField(root) ?: return
+            try {
+                val sobrou = !showingHint(entry) && stripAll(entry.text?.toString() ?: "").isNotEmpty()
+                if (sobrou) {
+                    setInputText(entry, "")
+                    entry.refresh()
+                    val limpo = showingHint(entry) || stripAll(entry.text?.toString() ?: "").isEmpty()
+                    RunLog.add(
+                        applicationContext,
+                        if (limpo) "🧹 Apaguei do campo do chat o texto que não foi enviado"
+                        else "⚠ Não consegui apagar do campo do chat o texto que não foi enviado"
+                    )
+                }
+                draftToClear = false
+            } finally {
+                safeRecycle(entry)
             }
-            return null
         } catch (e: Exception) {
-            return null
         } finally {
-            roots.forEach { safeRecycle(it) }
+            safeRecycle(root)
         }
     }
 
-    private fun captionLabel(n: AccessibilityNodeInfo): Boolean {
-        val id = n.viewIdResourceName ?: ""
-        val dica = if (Build.VERSION.SDK_INT >= 26) norm(n.hintText?.toString() ?: "") else ""
-        val tx = norm(n.text?.toString() ?: "")
-        val cd = norm(n.contentDescription?.toString() ?: "")
-        return id.endsWith("/caption") || id.contains("caption") ||
-            dica.contains("legenda") || dica.contains("caption") || tx.contains("legenda") || tx.contains("caption") ||
-            cd.contains("legenda") || cd.contains("caption")
-    }
-
-    // editable = true: só campo de digitar de verdade (para escrever). editable = false: também o "Adicione uma legenda" que
-    // ainda não é campo (para tocar e abrir). Janela com a caixa do chat (id "entry") nunca serve.
-    private fun captionFieldIn(root: AccessibilityNodeInfo, editable: Boolean): AccessibilityNodeInfo? {
-        var forte: AccessibilityNodeInfo? = null
-        var fraco: AccessibilityNodeInfo? = null
+    // O campo de digitar do chat, pelo id "entry" (só se for editável)
+    private fun findEntryField(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val q = ArrayDeque<AccessibilityNodeInfo>()
         q.add(root)
         var seen = 0
         while (q.isNotEmpty() && seen < 900) {
             val n = q.removeFirst()
             seen++
-            val id = n.viewIdResourceName ?: ""
-            if (id.endsWith("/entry")) return null   // janela do chat: a legenda nunca é escrita aí
-            val cls = n.className?.toString() ?: ""
-            val campo = n.isEditable && cls.contains("EditText")
-            if (editable) {
-                if (campo && n.isVisibleToUser) {
-                    if (captionLabel(n)) { if (forte == null) forte = n } else if (fraco == null) fraco = n
-                }
-            } else if (n.isVisibleToUser) {
-                val tx = norm(n.text?.toString() ?: "") + " " + norm(n.contentDescription?.toString() ?: "")
-                val botaoEnviar = tx.contains("enviar") || tx.contains("send")
-                if (!botaoEnviar && captionLabel(n)) { if (forte == null) forte = n } else if (!botaoEnviar && cls.contains("EditText") && fraco == null) fraco = n
-            }
+            if ((n.viewIdResourceName ?: "").endsWith("/entry") && n.isEditable) return n
             for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(it) }
         }
-        return forte ?: fraco
+        return null
     }
 
-    // Toca na caixa de legenda que ainda não é campo de digitar (o WhatsApp pode só abrir o campo depois do toque)
-    private fun tapCaptionPlaceholder(): Boolean {
-        val roots = mentionRoots()
-        try {
-            for (root in roots) {
-                val alvo = captionFieldIn(root, editable = false) ?: continue
-                val ok = tapSmall(alvo) || alvo.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                RunLog.add(applicationContext, "👆 Foto: toque na caixa de legenda (${describeNode(alvo)})" + (if (ok) "" else " — sem resposta"))
-                return ok
-            }
-            return false
-        } catch (e: Exception) {
-            return false
-        } finally {
-            roots.forEach { safeRecycle(it) }
+    // ---------------- Texto como LEGENDA da foto (texto primeiro, foto depois) ----------------
+    // 1) O texto é escrito no campo do chat com os passos conferidos de sempre (inclusive @todos), mas NÃO vai: o app não toca
+    //    em Enviar. 2) A foto entra pelo teclado do On Groups; o WhatsApp abre a prévia levando o texto do campo para a legenda.
+    // 3) Na prévia o app lê a legenda: igual ao texto = segue; vazia = segue (o texto deve ter ficado no campo do chat); diferente
+    //    do texto (cortada, por exemplo) = apaga a legenda, porque nunca sai um texto diferente do programado. 4) Toca no Enviar da
+    //    prévia e confere que voltou ao chat. 5) Confere o campo do chat: vazio = o texto foi junto com a foto (pronto); com o texto
+    //    = o WhatsApp não levou para a legenda, então o texto vai logo depois da foto; vazio mas sem o texto na foto (legenda vazia
+    //    ou apagada) = escreve o texto de novo e manda logo depois da foto. Assim o grupo sempre recebe a foto e o texto, uma vez só.
+
+    // Depois da foto (prévia fechada, de volta ao chat): o que fazer com o texto
+    private fun captionAfter(n: Int) {
+        setStep("conferindo o texto depois da foto")
+        var cur = ""
+        var hint = false
+        val found = withInputField { input ->
+            cur = input.text?.toString() ?: ""
+            hint = showingHint(input)
         }
-    }
-
-    // Toca no nó ou num "pai" pequeno (a barra da legenda); nunca num pai grande: tocar na foto esconde os botões da prévia
-    private fun tapSmall(node: AccessibilityNodeInfo): Boolean {
-        return try {
-            val altura = resources.displayMetrics.heightPixels
-            val b = Rect()
-            var cur: AccessibilityNodeInfo? = node
-            var level = 0
-            while (cur != null && level < 4) {
-                cur.getBoundsInScreen(b)
-                if (b.height() > altura / 4) return false
-                if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-                cur = cur.parent
-                level++
-            }
-            false
-        } catch (e: Exception) { false }
-    }
-
-    // A prévia da foto continua aberta? (janela do WhatsApp sem a caixa do chat, com a caixa de legenda ou o Enviar)
-    private fun previewStillOpen(): Boolean {
-        val roots = mentionRoots()
-        return try {
-            val s = scanImageScreen(roots)
-            s.caption || s.send != null
-        } catch (e: Exception) {
-            false
-        } finally {
-            roots.forEach { safeRecycle(it) }
-        }
-    }
-
-    // Etapa 3 com legenda: acha a caixa (até 3 olhadas, tocando nela se ainda não for campo) e começa a escrever
-    private fun captionOpen(attempt: Int) {
-        setStep("procurando a caixa de legenda")
-        val campo = findCaptionInput()
-        if (campo != null) {
-            safeRecycle(campo)
-            captionTyping = true
-            captionPending = true
-            RunLog.add(applicationContext, "📝 Foto: escrevendo o texto como legenda")
-            startHumanTyping()
+        if (!found && n < 3) {
+            scheduleTyping(700L) { captionAfter(n + 1) }
             return
         }
-        if (attempt < 3) {
-            val tocou = tapCaptionPlaceholder()
-            scheduleTyping(jit(if (tocou) 1_100L else 800L)) { captionOpen(attempt + 1) }
-            return
-        }
-        captionGiveUp("não achei a caixa de legenda na prévia da foto")
-    }
-
-    // Algo falhou enquanto escrevia a legenda: apaga o que foi escrito (nunca manda a foto com meia legenda) e decide o que fazer
-    private fun captionTypingFailed(reason: String) {
-        captionPending = false
-        try { withInputField { setInputText(it, "") } } catch (e: Exception) { }
-        scheduleTyping(600L) { captionClearCheck(reason, 1) }
-    }
-
-    private fun captionClearCheck(reason: String, n: Int) {
-        var resto = ""
-        var dica = false
-        val achou = withInputField { c ->
-            resto = c.text?.toString() ?: ""
-            dica = showingHint(c)
-        }
-        if (achou && !dica && stripAll(resto).isNotEmpty()) {
-            if (n < 3) {
-                withInputField { setInputText(it, "") }
-                scheduleTyping(600L) { captionClearCheck(reason, n + 1) }
-            } else {
-                captionTyping = false
-                imgFail("$reason e não consegui apagar a legenda")
-            }
-            return
-        }
-        captionTyping = false
-        // legenda vazia: com a prévia aberta, a foto vai sem legenda e o texto depois; sem prévia, o grupo é refeito
-        if (previewStillOpen()) captionGiveUp(reason) else imgFail("$reason (a prévia da foto fechou)")
-    }
-
-    // A legenda não deu neste grupo: a foto vai SEM legenda (Enviar da prévia) e o texto vai logo depois, no chat.
-    // Depois de 2 grupos assim na mesma rodada, os próximos já vão desse jeito (sem perder tempo tentando a legenda).
-    private fun captionGiveUp(reason: String) {
-        captionTyping = false
-        captionPending = false
-        captionSkip = true
-        PhotoStore.captionFails++
-        // a marcação @todos tentada na legenda não conta: ela vai ser tentada de novo no texto, no chat
-        if (mentionTried) {
-            RunRuntime.mentionTotal = (RunRuntime.mentionTotal - 1).coerceAtLeast(0)
-            if (RunRuntime.mentionNote == "marcou @todos") RunRuntime.mentionOk = (RunRuntime.mentionOk - 1).coerceAtLeast(0)
-            RunRuntime.mentionNote = ""
-            mentionTried = false
-        }
-        RunLog.add(applicationContext, "⚠ Foto: $reason. Mando a foto sem legenda e o texto logo depois")
-        if (PhotoStore.captionFails == 2) {
-            RunLog.add(applicationContext, "⚠ A legenda falhou em 2 grupos: até o fim desta rodada a foto vai sem legenda e o texto logo depois")
-        }
-        dumpImageScreen("legenda: $reason")
-        armImgTimeout()
-        imgStage = 3
-        imgTries = 0
-        scheduleTyping(jit(700L)) { imgTick() }
-    }
-
-    // Depois do toque em Enviar da prévia: a prévia tem que fechar (a foto saiu com a legenda)
-    private fun captionSendCheck(n: Int, checks: Int) {
-        setStep("conferindo que a foto saiu")
-        if (!previewStillOpen()) {
-            captionTyping = false
-            scheduleTyping(dStay()) { leaveChat("message_sent") }
-            return
-        }
+        val vazio = !found || hint || stripAll(cur).isEmpty()
+        val igual = found && !hint && matchesExpected(cur)
+        val rodizio = PhotoStore.modeText(applicationContext)
         when {
-            checks < 3 -> scheduleTyping(900L) { captionSendCheck(n, checks + 1) }   // o envio pode estar começando
-            n < 3 -> typingSendClick(n + 1)                                         // a prévia continua: o toque não pegou
+            captionState == 1 -> {
+                // a legenda tinha o texto: foi tudo numa mensagem só. Se o WhatsApp deixou uma cópia no campo, apaga (não manda de novo)
+                if (!vazio) withInputField { setInputText(it, "") }
+                captionDone("📷 Foto enviada com o texto na legenda (rodízio $rodizio)")
+            }
+            igual -> {
+                // o texto continua no campo: o WhatsApp não levou para a legenda. Vai agora, logo depois da foto
+                RunLog.add(applicationContext, "⚠ O WhatsApp não levou o texto para a legenda: mando o texto logo depois da foto (rodízio $rodizio)")
+                armTextTimeout()
+                scheduleTyping(dBeforeSend()) { typingSend(1) }
+            }
+            captionState == 0 && vazio -> {
+                // não deu para ler a legenda, mas o campo do chat esvaziou: o WhatsApp levou o texto junto com a foto
+                captionDone(
+                    "📷 Foto enviada; o campo do chat esvaziou, então o texto foi junto na legenda (rodízio $rodizio)" +
+                        (if (!found) ". Não consegui ler o campo do chat: confira no grupo" else "")
+                )
+            }
             else -> {
-                // 3 toques e a prévia continua aberta: nada saiu (desfaz a anotação de enviado e tenta sem legenda)
-                try {
-                    StorageManager.unmarkSent(
-                        applicationContext, RunRuntime.currentLink ?: "", RunRuntime.currentPkg.ifEmpty { "com.whatsapp" }
-                    )
-                } catch (e: Exception) {}
-                PhotoStore.uncommit(photoKey())
-                RunLog.add(applicationContext, "⛔ A prévia da foto continuou aberta depois de 3 toques em Enviar")
-                captionTypingFailed("o Enviar da prévia não respondeu")
+                // o texto não foi na foto (legenda vazia, apagada ou sobrou outro texto no campo): escreve de novo e manda logo depois
+                if (!vazio) withInputField { setInputText(it, "") }
+                RunLog.add(applicationContext, "⚠ O texto não foi na legenda da foto: escrevo de novo e mando logo depois da foto (rodízio $rodizio)")
+                undoMentionCount()
+                scheduleTyping(jit(900L)) { startHumanTyping() }
             }
         }
     }
 
-    // ---------------- Foto antes do texto (pelo teclado do On Groups) ----------------
-    // Com foto ligada, cada grupo recebe primeiro a foto e só depois o texto, no MESMO grupo que o app acabou de abrir:
+    private fun captionDone(nota: String) {
+        draftToClear = false
+        RunLog.add(applicationContext, nota)
+        setStep("foto com o texto na legenda enviada")
+        scheduleTyping(dStay()) { leaveChat("message_sent") }
+    }
+
+    // A marcação @todos tentada no texto que não foi na foto não conta: ela vai ser tentada de novo quando o texto for reescrito
+    private fun undoMentionCount() {
+        if (!mentionTried) return
+        RunRuntime.mentionTotal = (RunRuntime.mentionTotal - 1).coerceAtLeast(0)
+        if (RunRuntime.mentionNote == "marcou @todos") RunRuntime.mentionOk = (RunRuntime.mentionOk - 1).coerceAtLeast(0)
+        RunRuntime.mentionNote = ""
+        mentionTried = false
+    }
+
+    // Limite de tempo para o texto que vai depois da foto (o da foto não serve mais: ele contaria como falha da foto)
+    private fun armTextTimeout() {
+        timeoutRunnable?.let { handler.removeCallbacks(it) }
+        val limit = Runnable { if (isActive) safeFinish("retry_env") }
+        timeoutRunnable = limit
+        handler.postDelayed(limit, 60_000L)
+    }
+
+    // ---------------- Foto (pelo teclado do On Groups) ----------------
+    // Com foto ligada, cada grupo recebe a foto no MESMO grupo que o app acabou de abrir:
     // toca na caixa de mensagem -> troca para o teclado do On Groups -> o teclado coloca a foto na caixa (como um GIF) ->
-    // volta para o teclado do usuário -> o WhatsApp mostra a prévia -> toca em Enviar -> confere que voltou ao chat -> texto.
+    // volta para o teclado do usuário -> o WhatsApp mostra a prévia -> toca em Enviar -> confere que voltou ao chat.
+    // Sem legenda: a foto vai primeiro e o texto depois. Com o texto na legenda: o texto já foi escrito no campo ANTES da foto
+    // e o WhatsApp leva esse texto para a legenda da prévia (veja "Texto como LEGENDA da foto" acima).
     // Nunca usa a galeria (não tem como pegar outra foto). Se algo não der certo, grava a tela no Registro (letras trocadas
     // por x) e: falha passageira = o grupo é refeito; falha que não muda sozinha (teclado desativado, WhatsApp que não aceita
     // foto pelo teclado) = pausa a rodada com o motivo; prévia que não apareceu = pausa para você conferir no grupo.
@@ -1077,6 +983,8 @@ class GroupJoinerService : AccessibilityService() {
         var chatEntry = false                       // campo de mensagem do chat à vista
         var caption = false                         // campo de legenda da prévia da foto
         var send: AccessibilityNodeInfo? = null     // botão Enviar da prévia (nunca o do chat)
+        var captionNode: AccessibilityNodeInfo? = null  // campo de digitar da prévia (a legenda), se apareceu
+        var captionText: String? = null             // o que está escrito nele ("" = vazio; null = não achei o campo)
     }
 
     // Lê as janelas do WhatsApp: a prévia é uma tela (ou janela) SEM o campo do chat, com legenda e/ou botão Enviar
@@ -1087,6 +995,8 @@ class GroupJoinerService : AccessibilityService() {
             var rootCaption = false
             var rootSend: AccessibilityNodeInfo? = null
             var rootSendById = false
+            var rootCapNode: AccessibilityNodeInfo? = null   // campo com id/dica de legenda
+            var rootAnyNode: AccessibilityNodeInfo? = null   // senão, o primeiro campo de digitar à vista
             val q = ArrayDeque<AccessibilityNodeInfo>()
             q.add(root)
             var seen = 0
@@ -1100,9 +1010,14 @@ class GroupJoinerService : AccessibilityService() {
                 val dica = if (Build.VERSION.SDK_INT >= 26) norm(n.hintText?.toString() ?: "").trim() else ""
                 if (id.endsWith("/entry")) rootEntry = true
                 // campo de legenda da prévia: um campo de digitar (nunca o texto da legenda de uma foto no chat)
-                if (cls.contains("EditText") &&
-                    (id.endsWith("/caption") || dica.contains("legenda") || dica.contains("caption") || cd.contains("legenda") || cd.contains("caption"))
-                ) rootCaption = true
+                if (cls.contains("EditText")) {
+                    if (id.endsWith("/caption") || dica.contains("legenda") || dica.contains("caption") || cd.contains("legenda") || cd.contains("caption")) {
+                        rootCaption = true
+                        if (rootCapNode == null) rootCapNode = n
+                    } else if (rootAnyNode == null && n.isVisibleToUser) {
+                        rootAnyNode = n
+                    }
+                }
                 if (n.isVisibleToUser && n.isEnabled && (id.endsWith(":id/send") || tx in sendLabels || cd in sendLabels)) {
                     val porId = id.endsWith(":id/send")
                     if (rootSend == null || (porId && !rootSendById)) {
@@ -1117,9 +1032,27 @@ class GroupJoinerService : AccessibilityService() {
             } else {
                 if (rootCaption) s.caption = true
                 if (rootSend != null && s.send == null) s.send = rootSend
+                val campo = rootCapNode ?: rootAnyNode
+                if (campo != null && s.captionNode == null) {
+                    s.captionNode = campo
+                    s.captionText = captionTextOf(campo)
+                }
             }
         }
         return s
+    }
+
+    private val captionHints = setOf("adicione uma legenda", "add a caption", "adicionar legenda", "adicionar uma legenda", "legenda", "caption")
+
+    // O texto escrito na legenda. Campo vazio mostra a dica ("Adicione uma legenda..."): isso não é texto escrito
+    private fun captionTextOf(campo: AccessibilityNodeInfo): String {
+        val texto = campo.text?.toString() ?: ""
+        if (Build.VERSION.SDK_INT >= 26 && campo.isShowingHintText) return ""
+        val dica = if (Build.VERSION.SDK_INT >= 26) (campo.hintText?.toString() ?: "") else ""
+        val t = norm(texto).trim().trimEnd('.', '…', ' ')
+        if (dica.isNotEmpty() && t == norm(dica).trim().trimEnd('.', '…', ' ')) return ""
+        if (t in captionHints) return ""
+        return texto
     }
 
     private fun imgTap(n: AccessibilityNodeInfo, what: String): Boolean {
@@ -1135,6 +1068,8 @@ class GroupJoinerService : AccessibilityService() {
         imgTries = 0
         imgSendClicks = 0
         imgBackSeen = 0
+        captionState = -1   // texto na legenda: a legenda da prévia ainda não foi lida
+        captionClears = 0
         armImgTimeout()
         scheduleTyping(400L) { imgPrepare() }
     }
@@ -1276,17 +1211,13 @@ class GroupJoinerService : AccessibilityService() {
                     }
                 }
                 3 -> {
-                    if (captionMode && !captionSkip && PhotoStore.captionFails < 2 && messageToSend.isNotBlank()) {
-                        // legenda: acha a caixa de legenda da prévia e escreve o texto nela (os mesmos passos conferidos do
-                        // texto: digita, confere que está igual, toca no Enviar da prévia e confere que a prévia fechou).
-                        // Se não der, a foto vai sem legenda e o texto logo depois, no chat (captionGiveUp)
-                        setStep("procurando a caixa de legenda")
-                        scheduleTyping(jit(700L)) { captionOpen(1) }
-                        return
-                    }
-                    setStep("tocando em Enviar (foto)")
+                    // texto na legenda: antes do Enviar, confere a legenda que o WhatsApp montou com o texto do campo
+                    if (textFirst && !captionCheck(s)) return
+                    setStep(if (textFirst) "tocando em Enviar (foto com o texto na legenda)" else "tocando em Enviar (foto)")
                     val enviar = s.send
-                    if (enviar != null && imgTap(enviar, "Enviar a foto")) {
+                    if (enviar != null && imgTap(enviar, if (textFirst) "Enviar a foto com o texto" else "Enviar a foto")) {
+                        // texto na legenda: anota na hora, como no texto (se algo cair depois, o grupo não recebe tudo de novo)
+                        if (textFirst && imgSendClicks == 0) markSentNow()
                         imgSendClicks++
                         imgStage = 4
                         imgTries = 0
@@ -1308,7 +1239,12 @@ class GroupJoinerService : AccessibilityService() {
                                 scheduleTyping(jit(1_500L)) { imgTick() }
                             } else {
                                 imgTries++
-                                if (imgTries >= 4) imgFail("a foto não saiu (a prévia continua aberta)") else scheduleTyping(jit(1_000L)) { imgTick() }
+                                if (imgTries >= 4) {
+                                    if (textFirst) unmarkSentNow()   // nada saiu: a nova tentativa do grupo não pode ser pulada
+                                    imgFail("a foto não saiu (a prévia continua aberta)")
+                                } else {
+                                    scheduleTyping(jit(1_000L)) { imgTick() }
+                                }
                             }
                         }
                         s.chatEntry -> {
@@ -1329,9 +1265,80 @@ class GroupJoinerService : AccessibilityService() {
         }
     }
 
+    // Texto na legenda, na prévia, antes do Enviar: lê a legenda e devolve true para seguir (tocar em Enviar).
+    // Igual ao texto = segue. Vazia ou sem campo à vista = segue (o texto deve ter ficado no campo do chat: é conferido depois).
+    // Diferente do texto (cortada, por exemplo) = apaga a legenda e olha de novo, porque nunca sai um texto diferente do
+    // programado; se não conseguir apagar, a foto não vai (o grupo é refeito e, até o fim da rodada, a foto vai antes do texto).
+    private fun captionCheck(s: ImgScan): Boolean {
+        if (captionState in 0..2) return true
+        val leg = s.captionText
+        val legTxt = leg ?: ""
+        val vazia = stripAll(legTxt).isEmpty()
+        if (captionState == 3) {
+            // a legenda que não conferia foi apagada: só segue com ela vazia
+            if (vazia) return true
+            if (captionClears < 2) {
+                captionClears++
+                s.captionNode?.let { setInputText(it, "") }
+                scheduleTyping(jit(900L)) { imgTick() }
+                return false
+            }
+            PhotoStore.captionFails = 2
+            RunLog.add(applicationContext, "⚠ Até o fim desta rodada a foto vai antes do texto (sem legenda)")
+            imgFail("a legenda da prévia não confere com o texto e não consegui apagar")
+            return false
+        }
+        return when {
+            leg == null -> {
+                captionState = 0
+                RunLog.add(applicationContext, "📝 Foto: não achei a legenda na prévia; depois de enviar confiro se o texto foi junto")
+                dumpImageScreen("legenda: campo não encontrado na prévia")
+                true
+            }
+            vazia -> {
+                captionState = 2
+                RunLog.add(applicationContext, "📝 Foto: a prévia está sem legenda; depois de enviar confiro o campo do chat")
+                dumpImageScreen("legenda: prévia sem o texto")
+                true
+            }
+            matchesExpected(legTxt) -> {
+                captionState = 1
+                RunLog.add(applicationContext, "📝 Foto: a prévia já tem o texto na legenda (conferido)")
+                true
+            }
+            else -> {
+                captionState = 3
+                captionClears = 1
+                RunLog.add(
+                    applicationContext,
+                    "⚠ Foto: a legenda da prévia não confere com o texto (legenda ${stripAll(legTxt).length} caracteres, " +
+                        "texto ${stripAll(expectedPlain).length}): apago a legenda; a foto vai sem ela e o texto logo depois"
+                )
+                dumpImageScreen("legenda: diferente do texto")
+                s.captionNode?.let { setInputText(it, "") }
+                scheduleTyping(jit(900L)) { imgTick() }
+                false
+            }
+        }
+    }
+
+    private fun unmarkSentNow() {
+        try {
+            StorageManager.unmarkSent(applicationContext, RunRuntime.currentLink ?: "", RunRuntime.currentPkg.ifEmpty { "com.whatsapp" })
+        } catch (e: Exception) {}
+    }
+
     private fun imgDone() {
         val ctx = applicationContext
         PhotoStore.commitSent(ctx, photoKey())
+        if (textFirst) {
+            // texto na legenda: a foto saiu; agora confere se o texto foi junto (campo do chat vazio) ou ficou no campo
+            textFirst = false
+            armTextTimeout()
+            setStep("foto enviada: conferindo o texto")
+            scheduleTyping(jit(900L)) { captionAfter(1) }
+            return
+        }
         RunLog.add(ctx, "📷 Foto enviada neste grupo (rodízio ${PhotoStore.modeText(ctx)}). Agora o texto")
         setStep("foto enviada: indo para o texto")
         scheduleTyping(jit(1_500L)) { startHumanTyping() }
@@ -1362,6 +1369,11 @@ class GroupJoinerService : AccessibilityService() {
     // Não dá para saber se a foto saiu: pausa para o usuário conferir no grupo (nunca manda a foto duas vezes)
     private fun imgCheck(reason: String) {
         imgCleanup()
+        if (textFirst) {
+            // com o texto já escrito no campo a prévia não apareceu: até o fim da rodada a foto vai antes do texto (sem legenda)
+            PhotoStore.captionFails = 2
+            RunLog.add(applicationContext, "⚠ Até o fim desta rodada a foto vai antes do texto (sem legenda)")
+        }
         RunRuntime.stopNote = "📷 Foto: $reason. Confira no grupo e toque em Continuar"
         RunLog.add(applicationContext, "⚠ Foto: $reason. Pausei para você conferir no grupo")
         dumpImageScreen(reason)
@@ -1792,9 +1804,9 @@ class GroupJoinerService : AccessibilityService() {
         waCheckDone = null
         KeyboardBridge.pending = null
         imeRestore()   // se parou no meio da foto, o teclado do usuário volta
-        try { withInputField { setInputText(it, "") } } catch (e: Exception) {}   // escrevendo a legenda: apaga a legenda
-        captionTyping = false
-        captionPending = false
+        try { withInputField { setInputText(it, "") } } catch (e: Exception) {}   // apaga o texto que estava sendo escrito
+        textFirst = false
+        draftToClear = false
     }
 
     // ---------------- Escanear: lê a lista de conversas do WhatsApp (SÓ LEITURA: não envia nada) ----------------
@@ -2161,12 +2173,6 @@ class GroupJoinerService : AccessibilityService() {
         val link = RunRuntime.currentLink ?: return
         val pkg = RunRuntime.currentPkg.ifEmpty { "com.whatsapp" }
         try { StorageManager.markSent(applicationContext, link, pkg) } catch (e: Exception) {}
-        // legenda: o toque em Enviar da prévia leva a foto junto (o rodízio anda e o grupo não recebe a foto de novo)
-        if (captionPending) {
-            captionPending = false
-            try { PhotoStore.commitSent(applicationContext, photoKey()) } catch (e: Exception) {}
-            RunLog.add(applicationContext, "📷 Foto com o texto na legenda: toquei em Enviar")
-        }
     }
 
     // Sai do chat com segurança (só aperta Voltar com o WhatsApp na frente, conferindo), volta ao app e informa o resultado

@@ -46,7 +46,7 @@ object PhotoStore {
     @Volatile private var pickKey = ""  // grupo para o qual a foto atual foi escolhida
     @Volatile private var pickIdx = -1  // posição da foto escolhida para esse grupo
     @Volatile var dumps = 0            // diagnósticos de tela gravados nesta sessão (limite no serviço)
-    @Volatile var captionFails = 0     // grupos desta rodada em que a legenda não deu (com 2, o resto da rodada vai sem legenda)
+    @Volatile var captionFails = 0     // legenda que não deu nesta rodada (com 2, o resto da rodada vai com a foto antes do texto, sem legenda)
 
     /** Android 11 ou mais novo: só assim o serviço de acessibilidade consegue trocar para o teclado do On Groups e voltar. */
     fun supported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
