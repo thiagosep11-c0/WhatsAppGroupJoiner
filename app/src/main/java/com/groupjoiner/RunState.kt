@@ -60,4 +60,9 @@ object RunRuntime {
     @Volatile var scanning: Boolean = false    // escaneamento das conversas em andamento
     @Volatile var groupSeq: Long = 0L
     @Volatile var groupDone: Boolean = true
+
+    /** De quantos em quantos grupos seguidos sem resposta o app pergunta (painel ligado) ou pausa (sem painel). */
+    const val NORESP_LIMIT = 20
+    @Volatile var askNoResp: Int = 0           // pergunta aberta no painel: quantos grupos seguidos ficaram sem resposta (0 = nenhuma)
+    @Volatile var askNoRespAt: Long = 0L       // quando a pergunta foi feita (o painel e o Telegram não repetem o mesmo aviso)
 }

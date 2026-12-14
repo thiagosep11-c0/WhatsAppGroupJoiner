@@ -1137,7 +1137,7 @@ class MainActivity : AppCompatActivity() {
         RunRuntime.step = "começando"
         runStartedAt = System.currentTimeMillis()
         attempt = 1
-        envFailures = 0
+        zerarSemResposta()
         screenWaits = 0
         pauseReason = ""
         stage = "WAIT"
@@ -1452,7 +1452,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         attempt = 1
-        envFailures = 0
+        zerarSemResposta()
 
         val link = if (currentIndex < linkList.size) linkList[currentIndex] else ""
 
@@ -1532,12 +1532,36 @@ class MainActivity : AppCompatActivity() {
         addToHistory(link, "error_env")
         attempt = 1
         envFailures++
-        if (envFailures >= 3) {
-            currentIndex++
-            pauseRun("O WhatsApp/tela não respondeu em 3 grupos seguidos (${ScreenGuard.describe(this)})")
-            return
+        // muitos grupos seguidos sem resposta (de 20 em 20): com o painel ligado o app PERGUNTA lá se é para pausar (e segue
+        // enquanto ninguém responde); sem painel (ou sem sinal com ele) não há quem responder, então pausa como sempre fez
+        if (envFailures % RunRuntime.NORESP_LIMIT == 0) {
+            if (podePerguntarNoPainel()) {
+                RunRuntime.askNoResp = envFailures
+                RunRuntime.askNoRespAt = System.currentTimeMillis()
+                RunLog.add(
+                    this,
+                    "❓ $envFailures grupos seguidos sem resposta (${ScreenGuard.describe(this)}). Perguntei no painel se é para pausar; até lá sigo para o próximo grupo"
+                )
+                PanelClient.beat(this, true)
+            } else {
+                currentIndex++
+                pauseRun("O WhatsApp/tela não respondeu em $envFailures grupos seguidos (${ScreenGuard.describe(this)})")
+                return
+            }
         }
         scheduleNext()
+    }
+
+    /** O painel está ligado a este celular, com o controle remoto ligado e recebendo sinal agora: dá para perguntar e alguém pode responder. */
+    private fun podePerguntarNoPainel(): Boolean =
+        PanelClient.isPaired(this) && RemoteControl.isEnabled(this) &&
+            System.currentTimeMillis() - PanelClient.lastOkAt < 3 * 60_000L
+
+    /** Os grupos voltaram a responder (ou o envio recomeçou): zera a contagem e tira a pergunta do painel. */
+    private fun zerarSemResposta() {
+        envFailures = 0
+        RunRuntime.askNoResp = 0
+        RunRuntime.askNoRespAt = 0L
     }
 
     private fun scheduleNext(skipped: Boolean = false, pausaMs: Long? = null) {
@@ -1691,7 +1715,7 @@ class MainActivity : AppCompatActivity() {
         isPaused = false
         pauseReason = ""
         screenWaits = 0
-        envFailures = 0
+        zerarSemResposta()
         ForegroundService.clearAlert(this)
         clearPauseUi()
         RunRuntime.step = "retomando"

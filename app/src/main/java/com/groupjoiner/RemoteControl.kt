@@ -57,6 +57,7 @@ object RemoteControl {
         "switchwa" -> "Trocar WhatsApp"
         "msgget" -> "Ler a mensagem"
         "setmsg" -> "Trocar a mensagem"
+        "keepgoing" -> "Continuar sem pausar"
         else -> type
     }
 
@@ -72,6 +73,7 @@ object RemoteControl {
         "wacheck" -> "verificado"
         "msgget" -> "mensagem lida"
         "setmsg" -> "mensagem trocada: vale a partir do próximo grupo"
+        "keepgoing" -> "o envio segue sem pausar"
         else -> "feito"
     }
 
@@ -237,6 +239,7 @@ object RemoteControl {
             "switchwa" -> switchWa(ctx, id, type, cmd)   // troca o WhatsApp do envio sem trazer o app para a frente (não atrapalha o grupo aberto)
             "msgget" -> readMessage(ctx, id, type)        // a mensagem do envio em andamento (para o Editar mensagem do painel)
             "setmsg" -> setMessage(ctx, id, type, cmd)    // mensagem nova: vale a partir do próximo grupo (não atrapalha o grupo aberto)
+            "keepgoing" -> keepGoing(ctx, id, type)       // resposta "continuar" à pergunta dos grupos sem resposta (não mexe no grupo aberto)
             "pause", "resume", "start", "scan", "approvals", "wacheck" -> viaApp(ctx, cmd)
             else -> finish(ctx, id, type, "comando desconhecido neste app", "")
         }
@@ -274,6 +277,23 @@ object RemoteControl {
         }
         StorageManager.saveRun(ctx, snap.copy(message = texto))
         RunLog.add(ctx, "☁ Painel: mensagem trocada (vale a partir do próximo grupo)")
+        finish(ctx, id, type, null, okNote(type))
+    }
+
+    /**
+     * Painel: "Continuar enviando". O app tinha perguntado se era para pausar depois de vários grupos seguidos sem resposta
+     * e o usuário escolheu seguir: a pergunta some e só volta se chegar a mais [RunRuntime.NORESP_LIMIT] grupos seguidos.
+     */
+    private fun keepGoing(ctx: Context, id: String, type: String) {
+        val n = RunRuntime.askNoResp
+        val snap = StorageManager.loadRun(ctx)?.takeIf { it.active && it.pauseReason.isEmpty() }
+        if (n <= 0 || snap == null) {
+            finish(ctx, id, type, "o celular já não estava com esse aviso (voltou a responder ou o envio parou)", "")
+            return
+        }
+        RunRuntime.askNoResp = 0
+        RunRuntime.askNoRespAt = 0L
+        RunLog.add(ctx, "☁ Painel: você escolheu continuar sem pausar ($n grupos sem resposta). Pergunto de novo se chegar a ${n + RunRuntime.NORESP_LIMIT}")
         finish(ctx, id, type, null, okNote(type))
     }
 

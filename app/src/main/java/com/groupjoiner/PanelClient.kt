@@ -30,6 +30,8 @@ object PanelClient {
     private const val K_TOKEN = "token"
     private const val K_NAME = "name"
     private const val K_LAST_RUN = "last_run"
+    // 9 = grupos seguidos sem resposta: em vez de pausar em 3, o app pergunta no painel a cada 20 ("ask" no sinal: Pausar o
+    //     envio ou Continuar enviando, este último é o comando keepgoing) e só pausa sozinho se o painel não puder responder;
     // 8 = reenvio funciona: na entrada, o link que abre direto a conversa do grupo vira "já é membro" (antes virava falha)
     //     e a fase de mensagens manda também nesses grupos;
     // 7 = manda ao painel o resultado de cada grupo (listas salvas: Reenviar mensagem e Retentar falhas) e separa
@@ -38,7 +40,7 @@ object PanelClient {
     // 5 = trocar o WhatsApp no meio do envio; 4 = texto como legenda da foto; 3 = foto pelo teclado do On Groups, mensagens
     // intercaladas, estado dos WhatsApp e "Verificar WhatsApp" (2 era a foto pela galeria, que não funcionou).
     // O painel só manda o que o app avisa que sabe fazer.
-    const val FEATURE_LEVEL = 8
+    const val FEATURE_LEVEL = 9
     private const val MIN_GAP_MS = 6_000L     // sinais comuns: no máximo um a cada 6 s
     private const val FORCED_GAP_MS = 1_500L  // sinais importantes (fim de rodada, app aberto): no máximo um a cada 1,5 s
 
@@ -334,6 +336,10 @@ object PanelClient {
                     .put("skipped", feitos.count { it == "skipped_recent" })
             )
             o.put("pauseReason", snap.pauseReason)
+            // pergunta aberta (só com o envio andando): muitos grupos seguidos sem resposta; o painel mostra Pausar / Continuar
+            if (snap.pauseReason.isEmpty() && RunRuntime.askNoResp > 0) {
+                o.put("ask", JSONObject().put("kind", "noresp").put("n", RunRuntime.askNoResp).put("at", RunRuntime.askNoRespAt))
+            }
             o.put("elapsedSec", maxOf(0L, (now - snap.startedAt) / 1000))
             o.put("sinceProgressSec", maxOf(0L, (now - snap.progressAt) / 1000))
         } else {
