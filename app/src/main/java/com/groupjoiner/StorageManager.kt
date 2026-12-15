@@ -194,7 +194,9 @@ object StorageManager {
     }
 
     fun clearRun(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().remove(KEY_RUN).apply()
+        // sem rodada, sem modo lista: as opções da rodada pela lista vão junto (também quando finaliza pela notificação ou painel)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().remove(KEY_RUN).remove(KEY_LISTA).apply()
+        RunRuntime.lista = null
     }
 
     // ---- Envios: para não mandar a mesma mensagem duas vezes no mesmo grupo PELO MESMO WhatsApp ----
@@ -233,6 +235,59 @@ object StorageManager {
         return try {
             val p = context.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
             JSONObject(p.getString("sent_log", "{}") ?: "{}").optLong(sentKey(pkg, link), 0L)
+        } catch (e: Exception) { 0L }
+    }
+
+    // ---- Rodada pela lista de conversas: as opções ficam guardadas para o app continuar depois de qualquer parada ----
+    private const val KEY_LISTA = "lista_opts"
+
+    fun saveLista(context: Context, o: ListaOpts?) {
+        try {
+            val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            if (o == null) {
+                p.remove(KEY_LISTA)
+            } else {
+                p.putString(
+                    KEY_LISTA,
+                    JSONObject().put("test", o.test).put("leave", o.leave).put("persons", o.persons).put("ask", o.ask).toString()
+                )
+            }
+            p.apply()
+        } catch (e: Exception) { }
+    }
+
+    fun loadLista(context: Context): ListaOpts? {
+        val json = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LISTA, null) ?: return null
+        return try {
+            val o = JSONObject(json)
+            ListaOpts(o.optBoolean("test", true), o.optBoolean("leave", true), o.optBoolean("persons", false), o.optString("ask", ""))
+        } catch (e: Exception) { null }
+    }
+
+    // ---- Pessoas que já receberam a pergunta da rodada pela lista: cada pessoa recebe UMA vez por WhatsApp ----
+    // (fica no arquivo de ajustes: "Limpar histórico" não apaga; guarda as 5000 mais recentes)
+    fun markAsked(context: Context, pkg: String, name: String) {
+        try {
+            val p = context.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            val o = JSONObject(p.getString("asked_log", "{}") ?: "{}")
+            o.put("$pkg|$name", System.currentTimeMillis())
+            if (o.length() > 5000) {
+                val chaves = mutableListOf<Pair<String, Long>>()
+                val iter = o.keys()
+                while (iter.hasNext()) {
+                    val k = iter.next()
+                    chaves.add(Pair(k, o.optLong(k, 0L)))
+                }
+                chaves.sortedBy { c -> c.second }.take(o.length() - 5000).forEach { c -> o.remove(c.first) }
+            }
+            p.edit().putString("asked_log", o.toString()).apply()
+        } catch (e: Exception) { }
+    }
+
+    fun askedAt(context: Context, pkg: String, name: String): Long {
+        return try {
+            val p = context.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            JSONObject(p.getString("asked_log", "{}") ?: "{}").optLong("$pkg|$name", 0L)
         } catch (e: Exception) { 0L }
     }
 

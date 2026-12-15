@@ -164,6 +164,7 @@ class GroupJoinerService : AccessibilityService() {
             }
 
             val status = when {
+                listOpts != null && isSendingMessage -> listAct(root)   // rodada pela lista: decide o que fazer nesta conversa
                 isSendingMessage  -> trySendMessage(root)
                 isCheckingApproval -> tryCheckApproval(root)
                 else              -> tryJoinGroup(root)
@@ -1866,6 +1867,9 @@ class GroupJoinerService : AccessibilityService() {
         scanRunnable = null
         scanTimeout = null
         scanPkg = ""
+        listBusy = false        // busca na lista (rodada pela lista) também para
+        listRunnable = null
+        listTimeout = null
         hasReturned = false
         waCheckQueue.clear()
         waCheckDone = null
@@ -2240,11 +2244,969 @@ class GroupJoinerService : AccessibilityService() {
         val link = RunRuntime.currentLink ?: return
         val pkg = RunRuntime.currentPkg.ifEmpty { "com.whatsapp" }
         try { StorageManager.markSent(applicationContext, link, pkg) } catch (e: Exception) {}
+        // rodada pela lista: a pessoa que recebeu a pergunta não recebe de novo (anota na hora em que sai)
+        if (listOpts != null && listKind == "person" && listCurName.isNotEmpty()) {
+            try { StorageManager.markAsked(applicationContext, pkg, listCurName) } catch (e: Exception) {}
+        }
     }
 
     // Sai do chat com segurança (só aperta Voltar com o WhatsApp na frente, conferindo), volta ao app e informa o resultado
     private fun leaveChat(status: String) {
-        exitAndReturn(status)
+        // rodada pela lista: a mensagem que saiu numa conversa com PESSOA é a pergunta
+        val st = if (listOpts != null && listKind == "person" && status == "message_sent") "asked" else status
+        exitAndReturn(st)
+    }
+
+    // ---------------- Rodada PELA LISTA de conversas (painel, feat 10) ----------------
+    // O app abre o WhatsApp, desce a lista de conversas até o fim e entra na ÚLTIMA conversa que ainda não viu nesta rodada.
+    // Lá dentro decide: grupo em que dá para escrever -> a mensagem; grupo em que só admin escreve (ou de que já saiu) -> sai e
+    // apaga; comunidade -> sai da comunidade; pessoa -> a pergunta (uma vez só por pessoa). Para quando a última conversa que
+    // falta é de ontem ou de hoje. No modo teste só entra, olha e diz o que faria (não escreve, não sai, não apaga).
+    // A busca na lista é daqui; o resto (cada conversa, pausa, retomada, painel) é o mesmo caminho dos grupos por link.
+
+    private var listOpts: ListaOpts? = null
+    private var listRunnable: Runnable? = null
+    private var listTimeout: Runnable? = null
+    private var listBusy = false            // procurando a próxima conversa na lista
+    private var listSeq = 0L                // qual pedido da tela do app esta busca atende
+    private var listPkg = ""
+    private var listDone: Set<String> = emptySet()
+    private var listUps = 0                 // rolagens para cima (as conversas de baixo já foram vistas nesta rodada)
+    private var listUnknownDate = ""        // uma data que não consegui ler (exemplo para o aviso)
+    private var listUnknownDiag = ""
+    private var listCurName = ""            // nome da conversa aberta agora (como estava na lista)
+    private var listSub = ""                // subtítulo do topo da conversa ("online", "Ana, Bruno, Você"...)
+    private var listKind = ""               // o que a conversa aberta é: group, community, person, broadcast
+
+    private val DATE_UNKNOWN = -1
+    private val DATE_OLD = 0
+    private val DATE_YESTERDAY = 1
+    private val DATE_TODAY = 2
+
+    private class ListRow(val idx: Int, val name: String, val date: String, val kind: Int, val pinned: Boolean, val top: Int) {
+        val key: String get() = "$name · $date"
+    }
+
+    fun setListMode(o: ListaOpts?) {
+        listOpts = o
+    }
+
+    /**
+     * Procura a próxima conversa (a última da lista que ainda não foi vista nesta rodada) e entra nela. O WhatsApp já foi aberto
+     * pela tela do app. Logo antes de tocar na conversa avisa a tela (onListPicked), que registra e passa a esperar o resultado de
+     * sempre (onGroupProcessed). Sem conversa para tratar: onListEnded com "fim" (chegou em ontem/hoje), "tentar" (problema
+     * passageiro) ou "pausar" (precisa de você).
+     */
+    fun listNext(pkg: String, done: Set<String>, seq: Long) {
+        isActive = false
+        cancelAll()
+        listCancel()
+        listPkg = pkg
+        listDone = done
+        listSeq = seq
+        listBusy = true
+        listUps = 0
+        listUnknownDate = ""
+        listUnknownDiag = ""
+        listCurName = ""
+        listSub = ""
+        listKind = ""
+        val t = Runnable { if (listBusy) listEnd("não achei a próxima conversa na lista em 4 min", "tentar") }
+        listTimeout = t
+        handler.postDelayed(t, 240_000L)
+        setStep("abrindo a lista de conversas")
+        scheduleList(2_500L) { listPrepare(1) }
+    }
+
+    private fun listLaunch() {
+        try {
+            val i = packageManager.getLaunchIntentForPackage(listPkg)
+                ?: Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(listPkg)
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(i)
+        } catch (e: Exception) { }
+    }
+
+    private fun scheduleList(delayMs: Long, action: () -> Unit) {
+        listRunnable?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            if (!listBusy) return@Runnable
+            try { action() } catch (e: Exception) { listEnd("erro ao ler a lista: ${e.message}", "tentar") }
+        }
+        listRunnable = r
+        handler.postDelayed(r, delayMs)
+    }
+
+    private fun listCancel() {
+        listBusy = false
+        listRunnable?.let { handler.removeCallbacks(it) }
+        listRunnable = null
+        listTimeout?.let { handler.removeCallbacks(it) }
+        listTimeout = null
+    }
+
+    /** Fim da busca sem conversa para tratar: traz o app para a frente e diz o motivo. */
+    private fun listEnd(motivo: String, tipo: String) {
+        if (!listBusy) return
+        listCancel()
+        val seq = listSeq
+        setStep("voltando ao app")
+        bringAppToFront(1, null)
+        handler.postDelayed({
+            val act = MainActivity.instance
+            if (act != null) act.onListEnded(seq, motivo, tipo) else relaunchApp(true)
+        }, 600L)
+    }
+
+    /** Garante que a lista de conversas está na tela: volta de conversas e de telas de dados e toca na aba Conversas se precisar. */
+    private fun listPrepare(attempt: Int) {
+        val root = rootInActiveWindow
+        val pkgNow = root?.packageName?.toString() ?: ""
+        if (root == null || pkgNow != listPkg) {
+            safeRecycle(root)
+            if (attempt >= 8) {
+                listEnd("o ${WaHealth.name(listPkg)} não abriu na frente", "tentar")
+                return
+            }
+            if (attempt == 3 || attempt == 6) listLaunch()
+            scheduleList(1_500L) { listPrepare(attempt + 1) }
+            return
+        }
+        val saude = WaHealth.classify(root)
+        if (saude == WaHealth.BANNED || saude == WaHealth.NO_ACCOUNT) {
+            safeRecycle(root)
+            WaHealth.set(applicationContext, listPkg, saude)
+            listEnd(WaHealth.pauseText(listPkg, saude), "pausar")
+            return
+        }
+        // conversas selecionadas (toque longo que ficou): Voltar tira a seleção (senão tocar numa conversa só marca ela)
+        val selecao = listSelectionMode(root)
+        val list = if (selecao) null else findListNode(root)
+        val linhas = if (list != null) readListRows(list) else emptyList()
+        safeRecycle(list)
+        if (linhas.isNotEmpty()) {
+            safeRecycle(root)
+            RunRuntime.leftChatOk = true   // a lista de conversas está na tela: nenhuma conversa ficou aberta
+            listChip()
+            return
+        }
+        if (attempt >= 8) {
+            RunLog.add(applicationContext, "⚠ Lista de conversas não reconhecida (${listDiag(root)})")
+            safeRecycle(root)
+            listEnd("não achei a lista de conversas do WhatsApp na tela", "tentar")
+            return
+        }
+        // em outra aba (Atualizações, Comunidades, Ligações): toca em Conversas; numa conversa ou tela de dados: volta
+        val aba = if (selecao) null else findChip(root, listOf("conversas", "chats"))
+        if (aba != null && attempt % 2 == 1) listClick(aba, "aba Conversas") else performGlobalAction(GLOBAL_ACTION_BACK)
+        safeRecycle(root)
+        scheduleList(1_500L) { listPrepare(attempt + 1) }
+    }
+
+    /** Lista com conversas selecionadas (aparecem os botões de arquivar/fixar no topo)? */
+    private fun listSelectionMode(root: AccessibilityNodeInfo): Boolean {
+        val marcas = setOf("arquivar", "archive", "arquivar conversa", "archive chat", "desarquivar", "unarchive")
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 300) {
+                val node = q.removeFirst()
+                n++
+                val cls = node.className?.toString() ?: ""
+                if (cls.contains("RecyclerView") || cls.contains("ListView")) continue
+                if (norm(node.contentDescription?.toString() ?: "").trim() in marcas) return true
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+        return false
+    }
+
+    /** O filtro da lista tem que ser "Todas" (outro filtro ligado esconderia conversas). Só toca se não estiver ligado. */
+    private fun listChip() {
+        val root = rootInActiveWindow
+        if (root == null) {
+            scheduleList(800L) { listToBottom(0) }
+            return
+        }
+        var tocou = false
+        val chip = findChip(root, listOf("todas", "all"))
+        if (chip != null) {
+            val pai = chip.parent
+            val ligado = chip.isChecked || chip.isSelected || (pai != null && (pai.isChecked || pai.isSelected))
+            if (!ligado) tocou = listClick(chip, "filtro Todas")
+        }
+        safeRecycle(root)
+        scheduleList(if (tocou) 1_500L else 300L) { listToBottom(0) }
+    }
+
+    /** Desce a lista até o fim (a conversa mais antiga fica embaixo). */
+    private fun listToBottom(n: Int) {
+        val root = rootInActiveWindow
+        if (root == null || root.packageName?.toString() != listPkg) {
+            safeRecycle(root)
+            listEnd("saí do WhatsApp ao descer a lista", "tentar")
+            return
+        }
+        if (n == 0) setStep("descendo a lista de conversas")
+        val list = findListNode(root)
+        val moveu = try { list?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) ?: false } catch (e: Exception) { false }
+        safeRecycle(list)
+        safeRecycle(root)
+        if (moveu && n < 400) scheduleList(320L) { listToBottom(n + 1) } else scheduleList(1_000L) { listPick() }
+    }
+
+    /** Escolhe a conversa: a de baixo que ainda não foi vista. Se ela for de ontem ou de hoje, a rodada acabou. */
+    private fun listPick() {
+        val root = rootInActiveWindow
+        if (root == null || root.packageName?.toString() != listPkg) {
+            safeRecycle(root)
+            listEnd("saí do WhatsApp ao ler a lista", "tentar")
+            return
+        }
+        val list = findListNode(root)
+        if (list == null) {
+            safeRecycle(root)
+            listEnd("não achei a lista de conversas", "tentar")
+            return
+        }
+        setStep("lendo a lista de conversas")
+        val linhas = readListRows(list).sortedByDescending { it.top }   // de baixo para cima
+        for (r in linhas) {
+            if (r.key in listDone || r.pinned || listIgnoredName(r.name)) continue
+            if (r.kind == DATE_UNKNOWN) {
+                if (listUnknownDate.isEmpty()) listUnknownDate = r.date
+                continue
+            }
+            if (r.kind == DATE_TODAY || r.kind == DATE_YESTERDAY) {
+                safeRecycle(list)
+                safeRecycle(root)
+                listEnd("cheguei nas conversas de " + (if (r.kind == DATE_TODAY) "hoje" else "ontem"), "fim")
+                return
+            }
+            // a mais antiga que falta: entra nela
+            val act = MainActivity.instance
+            if (act == null) {
+                safeRecycle(list)
+                safeRecycle(root)
+                listCancel()
+                relaunchApp(true)
+                return
+            }
+            if (!act.onListPicked(listSeq, r.key, r.name)) {
+                // a tela do app não quer mais (pausou ou finalizou enquanto a lista era lida)
+                safeRecycle(list)
+                safeRecycle(root)
+                listCancel()
+                return
+            }
+            listCancel()   // a busca acabou: daqui em diante é o caminho de sempre (setWaiting + tryActOnScreen)
+            listCurName = r.name
+            listSub = ""
+            listKind = ""
+            setWaiting(true)
+            setStep("abrindo a conversa")
+            val row = try { list.getChild(r.idx) } catch (e: Exception) { null }
+            val ok = row != null && clickRow(row)
+            safeRecycle(row)
+            safeRecycle(list)
+            safeRecycle(root)
+            if (!ok) {
+                RunLog.add(applicationContext, "⚠ Não consegui tocar na conversa da lista")
+                safeFinish("retry_env")
+            }
+            return
+        }
+        // nenhuma conversa nova nesta tela: sobe um pouco (as de baixo já foram vistas nesta rodada)
+        val subiu = if (listUps < 120) {
+            try { list.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) } catch (e: Exception) { false }
+        } else false
+        safeRecycle(list)
+        safeRecycle(root)
+        if (subiu) {
+            listUps++
+            scheduleList(900L) { listPick() }
+            return
+        }
+        if (listUnknownDate.isNotEmpty() && listDone.isEmpty()) {
+            RunLog.add(applicationContext, "⚠ Data não reconhecida na lista: \"${listUnknownDate.take(24)}\" ($listUnknownDiag)")
+            listEnd("não reconheci a data das conversas (ex.: \"${listUnknownDate.take(24)}\")", "pausar")
+        } else {
+            listEnd("a lista acabou (cheguei no topo)", "fim")
+        }
+    }
+
+    /** Conversas que a rodada nunca mexe: Meta AI, o WhatsApp oficial e a conversa com você mesmo. */
+    private fun listIgnoredName(nome: String): Boolean {
+        val n = norm(nome).trim()
+        return n == "meta ai" || n == "whatsapp" || n.endsWith("(voce)") || n.endsWith("(you)")
+    }
+
+    private fun readListRows(list: AccessibilityNodeInfo): List<ListRow> {
+        val out = mutableListOf<ListRow>()
+        val b = Rect()
+        for (i in 0 until list.childCount) {
+            val row = list.getChild(i) ?: continue
+            row.getBoundsInScreen(b)
+            val infos = mutableListOf<NodeInfo>()
+            flatten(row, 0, infos)
+            safeRecycle(row)
+            val r = parseListRow(i, infos, b.top) ?: continue
+            if (r.kind == DATE_UNKNOWN && listUnknownDiag.isEmpty()) {
+                listUnknownDiag = infos.take(10).joinToString(" ") { "${it.id.substringAfterLast('/').ifEmpty { "-" }}=${mask(it.text.take(16))}" }
+            }
+            out.add(r)
+        }
+        return out
+    }
+
+    /** Uma linha da lista: nome, data (texto como aparece), tipo da data e se está fixada. null = não é uma conversa. */
+    private fun parseListRow(idx: Int, infos: List<NodeInfo>, top: Int): ListRow? {
+        // a data: pelo id da linha ("..._date") ou por um texto com cara de data/hora
+        val dataNo = infos.firstOrNull { it.id.contains("date") && it.text.isNotBlank() }
+            ?: infos.firstOrNull { it.text.isNotBlank() && listDateKind(it.text) != DATE_UNKNOWN }
+            ?: return null
+        val nomeNo = infos.firstOrNull { it.text.isNotBlank() && (it.id.contains("contact_name") || it.id.endsWith("/name")) }
+            ?: infos.firstOrNull {
+                it !== dataNo && it.text.isNotBlank() && listDateKind(it.text) == DATE_UNKNOWN && !it.text.trim().matches(onlyDigits)
+            }
+            ?: return null
+        val nome = nomeNo.text.trim()
+        val n = norm(nome)
+        if (n == "arquivadas" || n == "archived") return null
+        val data = dataNo.text.trim()
+        val fixada = infos.any { i ->
+            val id = i.id.substringAfterLast('/')
+            (i.cls.contains("Image") && (norm(i.desc).contains("fixad") || norm(i.desc).contains("pinned"))) ||
+                (id.contains("pin") && !id.contains("spin"))
+        }
+        return ListRow(idx, nome, data, listDateKind(data), fixada, top)
+    }
+
+    private val reHora = Regex("""^\d{1,2}[:h]\d{2}(\s?[ap]\.?\s?m\.?)?$""")
+    private val reData = Regex("""^(\d{1,2}/\d{1,2}(/\d{2,4})?|\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}-\d{1,2}-\d{2,4}|\d{4}-\d{1,2}-\d{1,2})$""")
+    private val diasSemana = setOf(
+        "segunda", "terca", "quarta", "quinta", "sexta", "segunda-feira", "terca-feira", "quarta-feira", "quinta-feira", "sexta-feira",
+        "sabado", "domingo", "seg", "ter", "qua", "qui", "sex", "sab", "dom",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "mon", "tue", "wed", "thu", "fri", "sat", "sun"
+    )
+
+    /** Data da lista: hora (hoje), "Ontem", dia da semana ou dd/mm/aaaa (mais antiga). */
+    private fun listDateKind(raw: String): Int {
+        val t = norm(raw).replace(' ', ' ').replace(' ', ' ').trim().removeSuffix(".").trim()
+        if (t.isEmpty()) return DATE_UNKNOWN
+        if (t == "hoje" || t == "today" || reHora.matches(t)) return DATE_TODAY
+        if (t == "ontem" || t == "yesterday") return DATE_YESTERDAY
+        if (t in diasSemana || reData.matches(t)) return DATE_OLD
+        return DATE_UNKNOWN
+    }
+
+    /** Toca na linha da conversa (a linha mesma ou, se ela não for tocável, o primeiro pedaço tocável dela). */
+    private fun clickRow(row: AccessibilityNodeInfo): Boolean {
+        return try {
+            if (row.isClickable && row.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            val q = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+            for (i in 0 until row.childCount) row.getChild(i)?.let { q.add(Pair(it, 1)) }
+            while (q.isNotEmpty()) {
+                val (n, d) = q.removeFirst()
+                if (n.isClickable && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                if (d < 3) for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(Pair(it, d + 1)) }
+            }
+            false
+        } catch (e: Exception) { false }
+    }
+
+    private fun listClick(node: AccessibilityNodeInfo, oQue: String): Boolean {
+        val ok = clickWithAncestors(node)
+        RunLog.add(applicationContext, (if (ok) "👆 Toque (lista): " else "⚠ Não consegui tocar (lista): ") + oQue)
+        return ok
+    }
+
+    /** Resumo curto da tela para o registro (classes e ids, sem textos), quando a lista não é reconhecida. */
+    private fun listDiag(root: AccessibilityNodeInfo): String {
+        val sb = StringBuilder()
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        while (q.isNotEmpty() && n < 25) {
+            val node = q.removeFirst()
+            n++
+            val cls = (node.className?.toString() ?: "").substringAfterLast('.')
+            val id = (node.viewIdResourceName ?: "").substringAfterLast('/')
+            sb.append(cls).append(if (id.isNotEmpty()) "#$id" else "").append('(').append(node.childCount).append(") ")
+            for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+        }
+        return sb.toString().trim().take(600)
+    }
+
+    // ---------- Dentro da conversa (rodada pela lista) ----------
+
+    /** Lê o topo da conversa: nome (id conversation_contact_name) e subtítulo. null = sem o id do nome. */
+    private fun listHeader(root: AccessibilityNodeInfo): String? {
+        var nome: String? = null
+        var sub = ""
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 500) {
+                val node = q.removeFirst()
+                n++
+                val id = node.viewIdResourceName ?: ""
+                if (id.endsWith("/conversation_contact_name") && nome == null) {
+                    nome = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
+                }
+                if (id.endsWith("/conversation_contact_status") && sub.isEmpty()) sub = (node.text?.toString() ?: "").trim()
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+        listSub = sub
+        return nome?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun listSameName(a: String, b: String): Boolean {
+        val x = norm(a).replace("…", "").replace("...", "").trim()
+        val y = norm(b).replace("…", "").replace("...", "").trim()
+        if (x.isEmpty() || y.isEmpty()) return false
+        return x == y || x.startsWith(y) || y.startsWith(x)
+    }
+
+    /** A conversa aberta é a que foi tocada na lista? true/false; null = a tela não é uma conversa. */
+    private fun listCheckChat(root: AccessibilityNodeInfo): Boolean? {
+        val nome = listHeader(root)
+        if (nome != null) return listSameName(nome, listCurName)
+        if (!estaNaConversa(root)) return null
+        // sem o id do nome no topo: procura o nome esperado no alto da tela
+        val altura = resources.displayMetrics.heightPixels
+        val b = Rect()
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 300) {
+                val node = q.removeFirst()
+                n++
+                val t = node.text?.toString() ?: ""
+                if (t.isNotBlank()) {
+                    node.getBoundsInScreen(b)
+                    if (b.top < altura * 0.2 && listSameName(t, listCurName)) return true
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+        return false
+    }
+
+    private val frasesSoAdmin = listOf(
+        "so administradores", "only admins", "apenas administradores", "admins can send", "somente administradores", "admin only",
+        "so adm", "only administrators", "somente admins", "apenas admins"
+    )
+    private val frasesForaDoGrupo = listOf(
+        "nao e mais participante", "nao e mais um participante", "nao faz mais parte", "no longer a participant", "no longer in this group"
+    )
+
+    /** Dá para escrever nesta conversa? "admin" = só admin envia; "fora" = não é mais participante; "" = dá (ou ainda não sei). */
+    private fun listCantWrite(root: AccessibilityNodeInfo): String {
+        val altura = resources.displayMetrics.heightPixels
+        val b = Rect()
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 800) {
+                val node = q.removeFirst()
+                n++
+                val cls = node.className?.toString() ?: ""
+                if (cls.contains("RecyclerView") || cls.contains("ListView")) continue   // as mensagens da conversa não contam
+                val t = norm((node.text?.toString() ?: "") + " " + (node.contentDescription?.toString() ?: "")).replace('’', '\'')
+                if (t.isNotBlank()) {
+                    node.getBoundsInScreen(b)
+                    if (b.top > altura * 0.55) {
+                        if (frasesForaDoGrupo.any { t.contains(it) }) return "fora"
+                        if (frasesSoAdmin.any { t.contains(it) }) return "admin"
+                    }
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+        val desligado = findDisabledInput(root)
+        if (desligado != null) {
+            safeRecycle(desligado)
+            return "admin"
+        }
+        return ""
+    }
+
+    /** O que a conversa é, pelo subtítulo do topo: group, person, broadcast ou "" (sem certeza: olha a tela de dados). */
+    private fun listKindBySub(sub: String): String {
+        val t = norm(sub).trim()
+        if (t.isEmpty()) return ""
+        if (t.contains("dados do grupo") || t.contains("group info") || t.contains("info do grupo")) return "group"
+        if (t.contains("dados do contato") || t.contains("contact info") || t.contains("info do contato") ||
+            t.contains("dados da empresa") || t.contains("business info")
+        ) return "person"
+        if (t == "online" || t.startsWith("visto por ultimo") || t.startsWith("last seen") || t.startsWith("visto hoje") ||
+            t.startsWith("visto ontem")
+        ) return "person"
+        if (t.contains("destinatario") || t.contains("recipient")) return "broadcast"
+        // a lista de participantes ("Ana, Bruno, Você"): grupo
+        val partes = t.split(",").map { it.trim() }
+        if (partes.size >= 2 && partes.any { it == "voce" || it == "you" }) return "group"
+        return ""
+    }
+
+    private fun listKindText(k: String): String = when (k) {
+        "group" -> "grupo"
+        "community" -> "comunidade"
+        "person" -> "pessoa"
+        "broadcast" -> "lista de transmissão"
+        else -> "não reconheci o tipo"
+    }
+
+    /** Rodada pela lista: o que fazer na conversa que acabou de abrir. */
+    private fun listAct(root: AccessibilityNodeInfo): String {
+        val certo = listCheckChat(root) ?: return "not_found"
+        if (!certo) {
+            RunLog.add(applicationContext, "⚠ Abriu outra conversa (não a \"${listCurName.take(40)}\"): volto e procuro de novo")
+            return "retry_env"
+        }
+        val semEnvio = listCantWrite(root)
+        if (semEnvio.isNotEmpty()) {
+            // não dá para escrever: grupo só de admin, avisos de comunidade ou grupo de que já saiu
+            val o = listOpts ?: return "error"
+            RunLog.add(applicationContext, "🔎 Não dá para escrever aqui (" + (if (semEnvio == "fora") "não é mais participante" else "só admin envia") + ")")
+            if (!o.leave) return "admin_only"   // sair desligado (no teste também): só pula
+            listInfoStart(INFO_SAIR)
+            return "typing"
+        }
+        if (findChatInput(root) == null) return "not_found"   // a conversa ainda está carregando
+        if (listKind.isEmpty()) {
+            val tipo = listKindBySub(listSub)
+            if (tipo.isEmpty()) {
+                listInfoStart(INFO_TIPO)
+                return "typing"
+            }
+            listKind = tipo
+            RunLog.add(applicationContext, "🔎 É ${listKindText(tipo)} (pelo topo da conversa)")
+        }
+        return listDecide(root)
+    }
+
+    /** Na conversa (já sabendo o que ela é e que dá para escrever): manda a mensagem, a pergunta ou pula. */
+    private fun listDecide(root: AccessibilityNodeInfo): String {
+        val o = listOpts ?: return "error"
+        return when (listKind) {
+            "group", "community" -> if (o.test) "t_send" else trySendMessage(root)
+            "person" -> when {
+                !o.persons || o.ask.isBlank() -> "skip_person"
+                StorageManager.askedAt(applicationContext, RunRuntime.currentPkg, listCurName) > 0L -> {
+                    RunLog.add(applicationContext, "⏭ Já mandei a pergunta para esta pessoa antes: pulei")
+                    "skip_person"
+                }
+                o.test -> "t_ask"
+                else -> {
+                    messageToSend = o.ask   // a pergunta vai só como texto, sem foto
+                    photoPlanned = false
+                    trySendMessage(root)
+                }
+            }
+            else -> "skip_other"
+        }
+    }
+
+    /** Resultado de um passo que não veio do tryActOnScreen: igual ao que ele faria. */
+    private fun listHandle(status: String) {
+        when (status) {
+            "typing" -> { }
+            "not_found" -> scheduleCheck(2_000L, 3)
+            else -> leaveChat(status)
+        }
+    }
+
+    private val INFO_TIPO = 1   // dá para escrever: só descobrir se é grupo ou pessoa
+    private val INFO_SAIR = 2   // não dá para escrever: ver se é comunidade e sair (no teste, só dizer)
+
+    private class InfoSinais {
+        var sairComunidade = false
+        var sairGrupo = false
+        var apagarGrupo = false
+        var grupo = false
+        var pessoa = false
+        var transmissao = false
+    }
+
+    private var infoSinais = InfoSinais()
+
+    private val txtSairComunidade = setOf("sair da comunidade", "exit community", "leave community")
+    private val txtSairGrupo = setOf("sair do grupo", "exit group", "leave group")
+    private val txtApagarGrupo = setOf("apagar grupo", "excluir grupo", "delete group")
+    private val txtGrupo = setOf(
+        "dados do grupo", "group info", "info do grupo", "adicionar participantes", "add participants", "convidar via link",
+        "invite via link", "convidar por link", "permissoes do grupo", "group permissions", "descricao do grupo", "group description",
+        "adicionar descricao do grupo", "add group description", "denunciar grupo", "report group"
+    )
+    private val txtPessoa = setOf(
+        "dados do contato", "contact info", "info do contato", "dados da empresa", "business info", "conta comercial", "business account"
+    )
+    private val reMembros = Regex("""^(grupo\s*[·•.-]\s*|group\s*[·•.-]\s*)?[\d.,]+\s+(participantes?|membros?|participants?|members?)$""")
+    private val reDestinatarios = Regex("""^\d+\s+(destinatarios?|recipients?)$""")
+
+    /** Toca no topo da conversa para abrir a tela de dados (do grupo ou do contato). */
+    private fun listInfoStart(objetivo: Int) {
+        // limite para dados + sair + apagar (o de 20 s do setWaiting não dá)
+        timeoutRunnable?.let { handler.removeCallbacks(it) }
+        val limit = Runnable { if (isActive) safeFinish("retry_env") }
+        timeoutRunnable = limit
+        handler.postDelayed(limit, 90_000L)
+        infoSinais = InfoSinais()
+        setStep("abrindo os dados da conversa")
+        val root = rootInActiveWindow
+        val topo = if (root != null) listFindById(root, listOf("/conversation_contact", "/conversation_contact_name")) else null
+        val ok = topo != null && clickWithAncestors(topo)
+        safeRecycle(topo)
+        safeRecycle(root)
+        if (!ok) {
+            RunLog.add(applicationContext, "⚠ Não consegui abrir os dados da conversa")
+            safeFinish(if (objetivo == INFO_SAIR) "admin_only" else "skip_other")
+            return
+        }
+        scheduleTyping(2_000L) { listInfoRead(objetivo, 0) }
+    }
+
+    private fun listFindById(root: AccessibilityNodeInfo, ids: List<String>): AccessibilityNodeInfo? {
+        for (want in ids) {
+            val q = ArrayDeque<AccessibilityNodeInfo>()
+            q.add(root)
+            var n = 0
+            while (q.isNotEmpty() && n < 500) {
+                val node = q.removeFirst()
+                n++
+                if ((node.viewIdResourceName ?: "").endsWith(want)) return node
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        }
+        return null
+    }
+
+    /** Junta o que a tela de dados mostra (comparando o texto INTEIRO de cada pedaço: descrição de grupo não engana). */
+    private fun listCollectInfo(root: AccessibilityNodeInfo, s: InfoSinais) {
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 1500) {
+                val node = q.removeFirst()
+                n++
+                for (bruto in listOf(node.text?.toString() ?: "", node.contentDescription?.toString() ?: "")) {
+                    if (bruto.isBlank()) continue
+                    val t = norm(bruto).replace(' ', ' ').trim()
+                    when {
+                        t in txtSairComunidade -> s.sairComunidade = true
+                        t in txtSairGrupo -> s.sairGrupo = true
+                        t in txtApagarGrupo -> s.apagarGrupo = true
+                        t in txtGrupo || reMembros.matches(t) -> s.grupo = true
+                        t in txtPessoa || t == "bloquear" || t == "block" || t.startsWith("bloquear ") || t.startsWith("block ") -> s.pessoa = true
+                        t.contains("lista de transmissao") || t.contains("broadcast list") || reDestinatarios.matches(t) -> s.transmissao = true
+                    }
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+    }
+
+    /** Rola a tela de dados para baixo (as opções de sair ficam no fim). */
+    private fun listScrollInfo(root: AccessibilityNodeInfo): Boolean {
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = -1
+        val b = Rect()
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 600) {
+                val node = q.removeFirst()
+                n++
+                if (node.isScrollable) {
+                    node.getBoundsInScreen(b)
+                    val area = b.width() * b.height()
+                    if (area > bestArea) {
+                        best = node
+                        bestArea = area
+                    }
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+            return best?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) ?: false
+        } catch (e: Exception) {
+            return false
+        }
+    }
+
+    private fun listInfoRead(objetivo: Int, n: Int) {
+        val root = rootInActiveWindow
+        if (root == null || !isTargetRoot(root)) {
+            safeRecycle(root)
+            safeFinish("retry_env")
+            return
+        }
+        listCollectInfo(root, infoSinais)
+        val s = infoSinais
+        val sabeSair = s.sairComunidade || s.sairGrupo || s.apagarGrupo
+        // tipo: basta um sinal; sair: precisa achar a opção de sair (fica no fim da tela de dados)
+        val falta = if (objetivo == INFO_TIPO) !(sabeSair || s.grupo || s.pessoa || s.transmissao) else !(sabeSair || s.pessoa || s.transmissao)
+        if (falta && n < 10 && listScrollInfo(root)) {
+            safeRecycle(root)
+            scheduleTyping(800L) { listInfoRead(objetivo, n + 1) }
+            return
+        }
+        safeRecycle(root)
+        val tipo = when {
+            s.transmissao -> "broadcast"
+            s.sairComunidade -> "community"
+            s.sairGrupo || s.apagarGrupo || s.grupo -> "group"
+            s.pessoa -> "person"
+            else -> ""
+        }
+        listKind = tipo
+        RunLog.add(applicationContext, "🔎 É ${listKindText(tipo)} (pela tela de dados)")
+        if (objetivo == INFO_TIPO) {
+            if (tipo == "" || tipo == "broadcast") {
+                safeFinish("skip_other")
+                return
+            }
+            // volta para a conversa e age nela
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            scheduleTyping(1_500L) { listBackInChat(0) }
+            return
+        }
+        val o = listOpts
+        when {
+            tipo != "community" && tipo != "group" -> safeFinish("skip_other")   // pessoa ou transmissão sem campo: não mexe
+            o == null -> safeFinish("error")
+            !o.leave -> safeFinish("admin_only")
+            o.test -> safeFinish(if (tipo == "community") "t_leavec" else "t_leave")
+            tipo == "community" -> listTapExit(true)
+            s.sairGrupo -> listTapExit(false)
+            s.apagarGrupo -> listTapDelete()   // já tinha saído: só apaga
+            else -> {
+                RunLog.add(applicationContext, "⚠ Não achei \"Sair do grupo\" na tela de dados")
+                safeFinish("admin_only")
+            }
+        }
+    }
+
+    /** Voltou da tela de dados para a conversa: confere que é a mesma e age (envia, pergunta ou pula). */
+    private fun listBackInChat(n: Int) {
+        val root = rootInActiveWindow
+        if (root == null || !isTargetRoot(root)) {
+            safeRecycle(root)
+            safeFinish("retry_env")
+            return
+        }
+        val certo = listCheckChat(root)
+        if (certo == null) {
+            safeRecycle(root)
+            if (n < 3) {
+                if (n == 1) performGlobalAction(GLOBAL_ACTION_BACK)   // ainda na tela de dados
+                scheduleTyping(1_200L) { listBackInChat(n + 1) }
+                return
+            }
+            safeFinish("retry_env")
+            return
+        }
+        if (!certo) {
+            safeRecycle(root)
+            RunLog.add(applicationContext, "⚠ Voltou para outra conversa: refaço")
+            safeFinish("retry_env")
+            return
+        }
+        val st = listDecide(root)
+        safeRecycle(root)
+        listHandle(st)
+    }
+
+    /** Acha um pedaço da tela pelo texto inteiro (sem acento, sem diferença de maiúsculas). */
+    private fun listFindExact(root: AccessibilityNodeInfo, textos: Set<String>): AccessibilityNodeInfo? {
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 1500) {
+                val node = q.removeFirst()
+                n++
+                val t = norm(node.text?.toString() ?: "").trim()
+                val d = norm(node.contentDescription?.toString() ?: "").trim()
+                if (t in textos || d in textos) return node
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+        return null
+    }
+
+    private val CONF_SAIR = 1
+    private val CONF_SAIR_COM = 2
+    private val CONF_APAGAR = 3
+    private val btSair = setOf(
+        "sair", "exit", "leave", "sair do grupo", "exit group", "leave group", "sair da comunidade", "exit community", "leave community",
+        "sair e apagar", "exit and delete"
+    )
+    private val btApagar = setOf("apagar", "excluir", "delete", "apagar grupo", "excluir grupo", "delete group", "apagar conversa", "delete chat")
+
+    /** Toca em "Sair da comunidade" / "Sair do grupo" (a confirmação vem depois). */
+    private fun listTapExit(comunidade: Boolean) {
+        setStep(if (comunidade) "saindo da comunidade" else "saindo do grupo")
+        val root = rootInActiveWindow
+        val alvo = if (root != null) listFindExact(root, if (comunidade) txtSairComunidade else txtSairGrupo) else null
+        val ok = alvo != null && clickWithAncestors(alvo)
+        safeRecycle(alvo)
+        safeRecycle(root)
+        if (!ok) {
+            RunLog.add(applicationContext, "⚠ Não consegui tocar em " + (if (comunidade) "Sair da comunidade" else "Sair do grupo"))
+            safeFinish("admin_only")
+            return
+        }
+        RunLog.add(applicationContext, "👆 Toque (lista): " + (if (comunidade) "Sair da comunidade" else "Sair do grupo"))
+        scheduleTyping(1_500L) { listConfirm(if (comunidade) CONF_SAIR_COM else CONF_SAIR, 0) }
+    }
+
+    /** Toca em "Apagar grupo" (grupo de que já saiu). */
+    private fun listTapDelete() {
+        setStep("apagando o grupo")
+        val root = rootInActiveWindow
+        val alvo = if (root != null) listFindExact(root, txtApagarGrupo) else null
+        val ok = alvo != null && clickWithAncestors(alvo)
+        safeRecycle(alvo)
+        safeRecycle(root)
+        if (!ok) {
+            RunLog.add(applicationContext, "⚠ Não consegui tocar em Apagar grupo")
+            safeFinish("admin_only")
+            return
+        }
+        RunLog.add(applicationContext, "👆 Toque (lista): Apagar grupo")
+        scheduleTyping(1_500L) { listConfirm(CONF_APAGAR, 0) }
+    }
+
+    /** O botão de confirmar da janelinha (Sair / Apagar): só botões, nunca a opção da tela de dados que está atrás. */
+    private fun listFindDialogButton(textos: Set<String>): AccessibilityNodeInfo? {
+        val raizes = mutableListOf<AccessibilityNodeInfo>()
+        try { rootInActiveWindow?.let { raizes.add(it) } } catch (e: Exception) { }
+        try { windows?.forEach { w -> w.root?.let { raizes.add(it) } } } catch (e: Exception) { }
+        for (r in raizes) {
+            if (!isTargetRoot(r)) continue
+            val q = ArrayDeque<AccessibilityNodeInfo>()
+            q.add(r)
+            var n = 0
+            while (q.isNotEmpty() && n < 600) {
+                val node = q.removeFirst()
+                n++
+                val cls = node.className?.toString() ?: ""
+                val id = node.viewIdResourceName ?: ""
+                val t = norm(node.text?.toString() ?: "").trim()
+                if ((cls.contains("Button") || id == "android:id/button1") && node.isEnabled && node.isVisibleToUser && t in textos) return node
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        }
+        return null
+    }
+
+    private fun listConfirm(tipo: Int, n: Int) {
+        val bt = listFindDialogButton(if (tipo == CONF_APAGAR) btApagar else btSair)
+        if (bt == null) {
+            if (n < 4) {
+                scheduleTyping(800L) { listConfirm(tipo, n + 1) }
+                return
+            }
+            RunLog.add(applicationContext, "⚠ Não achei o botão de confirmar")
+            safeFinish(if (tipo == CONF_APAGAR) "left_group" else "admin_only")
+            return
+        }
+        val ok = clickWithAncestors(bt)
+        safeRecycle(bt)
+        RunLog.add(applicationContext, if (ok) "👆 Toque (lista): confirmar" else "⚠ Não consegui tocar em confirmar")
+        if (!ok) {
+            safeFinish(if (tipo == CONF_APAGAR) "left_group" else "admin_only")
+            return
+        }
+        when (tipo) {
+            CONF_SAIR -> {
+                setStep("apagando o grupo")
+                scheduleTyping(2_500L) { listAfterExit(0) }
+            }
+            CONF_SAIR_COM -> scheduleTyping(2_500L) { listAfterExitCommunity(0) }
+            else -> scheduleTyping(2_500L) { listAfterDelete(0) }
+        }
+    }
+
+    /** Saiu do grupo: agora a tela de dados mostra "Apagar grupo" (no fim). Apaga para a conversa sumir da lista. */
+    private fun listAfterExit(n: Int) {
+        val root = rootInActiveWindow
+        if (root == null || !isTargetRoot(root)) {
+            safeRecycle(root)
+            safeFinish("left_group")
+            return
+        }
+        val apagar = listFindExact(root, txtApagarGrupo)
+        if (apagar != null) {
+            val ok = clickWithAncestors(apagar)
+            safeRecycle(apagar)
+            safeRecycle(root)
+            if (ok) {
+                RunLog.add(applicationContext, "👆 Toque (lista): Apagar grupo")
+                scheduleTyping(1_500L) { listConfirm(CONF_APAGAR, 0) }
+            } else {
+                RunLog.add(applicationContext, "⚠ Saí do grupo, mas não consegui tocar em Apagar grupo")
+                safeFinish("left_group")
+            }
+            return
+        }
+        if (n < 4) {
+            listScrollInfo(root)
+            safeRecycle(root)
+            scheduleTyping(900L) { listAfterExit(n + 1) }
+            return
+        }
+        val aindaDentro = listFindExact(root, txtSairGrupo)
+        safeRecycle(root)
+        if (aindaDentro != null) {
+            safeRecycle(aindaDentro)
+            RunLog.add(applicationContext, "⚠ A saída do grupo não se confirmou (Sair do grupo continua na tela)")
+            safeFinish("admin_only")
+            return
+        }
+        RunLog.add(applicationContext, "⚠ Saí do grupo, mas não achei Apagar grupo")
+        safeFinish("left_group")
+    }
+
+    private fun listAfterExitCommunity(n: Int) {
+        val root = rootInActiveWindow
+        val ainda = if (root != null && isTargetRoot(root)) listFindExact(root, txtSairComunidade) else null
+        safeRecycle(root)
+        if (ainda != null) {
+            safeRecycle(ainda)
+            if (n < 2) {
+                scheduleTyping(1_200L) { listAfterExitCommunity(n + 1) }
+                return
+            }
+            RunLog.add(applicationContext, "⚠ A saída da comunidade não se confirmou")
+            safeFinish("admin_only")
+            return
+        }
+        safeFinish("left_community")
+    }
+
+    private fun listAfterDelete(n: Int) {
+        val root = rootInActiveWindow
+        val ainda = if (root != null && isTargetRoot(root)) listFindExact(root, txtApagarGrupo) else null
+        safeRecycle(root)
+        if (ainda != null) {
+            safeRecycle(ainda)
+            if (n < 2) {
+                scheduleTyping(1_200L) { listAfterDelete(n + 1) }
+                return
+            }
+            RunLog.add(applicationContext, "⚠ Saí do grupo, mas o Apagar grupo não se confirmou")
+        }
+        safeFinish("left_group")
     }
 
     // --- Verificação de aprovação ---

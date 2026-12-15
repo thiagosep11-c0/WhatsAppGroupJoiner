@@ -196,8 +196,13 @@ class MainActivity : AppCompatActivity() {
     private var pauseReason = ""
     private var runStartedAt = 0L
     private var pendingListaCmd = ""   // Novo envio do painel que vai começar a próxima rodada (a lista fica ligada a ele)
+    // rodada pela lista de conversas (RunRuntime.lista != null): os "links" da rodada são as conversas, "nome · data"
+    private var listSeq = 0L           // busca na lista em andamento (o serviço devolve com este número)
+    private var listPickFails = 0      // buscas seguidas que não acharam a lista (3 = pausa com o motivo)
+    private var listErrors = 0         // conversas seguidas em que a tela não foi reconhecida (5 = pausa)
 
     companion object {
+        const val LISTA_TESTE_MAX = 30     // no modo teste a rodada pela lista para nesta quantidade de conversas
         var instance: MainActivity? = null
         @Volatile var isForeground = false   // o serviço de acessibilidade confere isto depois de trazer o app para a frente
         var selectedPackage = "com.whatsapp"
@@ -825,6 +830,10 @@ class MainActivity : AppCompatActivity() {
      */
     fun remoteSwitchWa(pkg: String): String? {
         if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") return "WhatsApp inválido"
+        // a rodada pela lista anda na lista de UM WhatsApp: trocar no meio misturaria as duas listas
+        if ((runActive || isRunning) && RunRuntime.lista != null) {
+            return "na rodada pela lista não dá para trocar o WhatsApp no meio: finalize e comece de novo no outro"
+        }
         if (!WaHealth.installed(this, pkg)) return "o ${WaHealth.name(pkg)} não está instalado neste celular"
         val antes = selectedPackage
         selectedPackage = pkg
@@ -894,6 +903,7 @@ class MainActivity : AppCompatActivity() {
         if (isRunning || runActive || scanInProgress) return "já há um processo em andamento neste celular"
         if (GroupJoinerService.serviceInstance == null || !isAccessibilityEnabled()) return "serviço de acessibilidade desligado"
         val payload = cmd.optJSONObject("payload") ?: return "o comando veio sem a lista de grupos"
+        if (params.optString("mode") == "lista") return remoteStartLista(payload, params)
         val arr = payload.optJSONArray("links") ?: return "o comando veio sem a lista de grupos"
         val links = mutableListOf<String>()
         for (i in 0 until arr.length()) {
@@ -949,6 +959,191 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return null
+    }
+
+    /**
+     * Painel: rodada PELA LISTA de conversas. Sem links: o celular desce a lista do WhatsApp e trata a última conversa, depois a
+     * nova última, até chegar nas de ontem. Grupos recebem a mensagem (e a foto, se veio); pessoas, a pergunta (uma vez só).
+     */
+    private fun remoteStartLista(payload: org.json.JSONObject, params: org.json.JSONObject): String? {
+        val varias = mutableListOf<String>()
+        val listaMsgs = payload.optJSONArray("messages")
+        if (listaMsgs != null) {
+            for (i in 0 until listaMsgs.length()) {
+                val m = listaMsgs.optString(i).trim()
+                if (m.isNotEmpty()) varias.add(m)
+            }
+        }
+        val message = if (varias.size > 1) MessageVariants.join(varias) else payload.optString("message", "").trim()
+        if (message.isEmpty()) return "a mensagem dos grupos veio vazia"
+        val ask = payload.optString("ask", "").trim()
+        val o = ListaOpts(
+            test = params.optBoolean("test", true),
+            leave = params.optBoolean("leave", true),
+            persons = params.optBoolean("persons", false) && ask.isNotEmpty(),
+            ask = ask
+        )
+        if (varias.size > 1) MessageVariants.resetRotation(this)
+        if (params.has("rot")) PhotoStore.setMode(this, if (params.optString("rot") == "rnd") "rnd" else "seq")
+        if (params.has("caption")) PhotoStore.setCaption(this, params.optBoolean("caption", true))
+        remoteScreenProblem()?.let { return it }
+        val business = params.optString("wa", "normal") == "business"
+        selectedPackage = if (business) "com.whatsapp.w4b" else "com.whatsapp"
+        if (business) radioBusiness.isChecked = true else radioNormal.isChecked = true
+        saveSavedSettings()
+        showTab("home")
+        RunLog.add(
+            this,
+            "☁ Painel: rodada pela lista de conversas no ${appName(selectedPackage)}" +
+                (if (o.test) " · SÓ TESTE (não envia, não sai, não apaga; para em $LISTA_TESTE_MAX conversas)" else "") +
+                " · pessoas: " + (if (o.persons) "pergunta (uma vez por pessoa)" else "puladas") +
+                " · grupos só de admin e comunidades: " + (if (o.leave) "sai" else "pula") +
+                (if (PhotoStore.isActive(this)) " · grupos com foto" else "")
+        )
+        beginLista(message, o)
+        return null
+    }
+
+    private fun beginLista(message: String, o: ListaOpts) {
+        isPhase2 = true
+        lastRunMessage = message
+        saveTypingSettings()
+        linkList = mutableListOf()
+        listPickFails = 0
+        listErrors = 0
+        resetListUi("📜 Pela lista de conversas" + (if (o.test) " (teste)" else ""))
+        acquireScreenLock()
+        beginRun(Phase.MESSAGES, message, o)
+        openNextLink()
+    }
+
+    /** Rodada pela lista: abre o WhatsApp e pede ao serviço a próxima conversa (a última da lista que ainda não foi vista). */
+    private fun openNextFromList() {
+        val o = RunRuntime.lista ?: return
+        val svc = GroupJoinerService.serviceInstance ?: return
+        if (o.test && currentIndex >= LISTA_TESTE_MAX) {
+            RunLog.add(this, "🧪 Teste: parei depois de $LISTA_TESTE_MAX conversas (de verdade ele segue até chegar nas conversas de ontem)")
+            finishOrChain()
+            return
+        }
+        applyServiceMode()
+        RunRuntime.currentPkg = selectedPackage
+        RunRuntime.step = "procurando a próxima conversa na lista"
+        persistRun("WAIT", 300_000L)   // descer uma lista grande leva tempo: o vigia espera até 5 min
+        runOnUiThread { tvCountdown.text = "📜 Procurando a próxima conversa..." }
+        refreshWakeLock()
+        try {
+            val i = packageManager.getLaunchIntentForPackage(selectedPackage)
+                ?: Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(selectedPackage)
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(i)
+        } catch (e: Exception) {
+            RunLog.add(this, "⚠ Não consegui abrir o ${appName(selectedPackage)}: ${e.message}")
+        }
+        listSeq = System.currentTimeMillis()
+        svc.listNext(selectedPackage, linkList.take(currentIndex).toSet(), listSeq)
+    }
+
+    /**
+     * O serviço achou a conversa e vai tocar nela: registra como o "grupo" atual da rodada. Devolve false se a rodada não quer
+     * mais (pausada ou finalizada enquanto a lista era lida): aí o serviço não toca em nada.
+     */
+    fun onListPicked(seq: Long, key: String, nome: String): Boolean {
+        if (seq != listSeq || !runActive || !isRunning || isPaused || RunRuntime.lista == null) return false
+        listSeq = 0L
+        val atual = linkList.getOrNull(currentIndex)
+        if (atual != null && atual != key) {
+            // a conversa que estava sendo refeita não é mais a última da lista (mudou de lugar ou sumiu): fica como falha
+            RunLog.add(this, "⚠ ${Phase.label(phase)} ${currentIndex + 1}: a conversa que eu ia refazer mudou de lugar ou sumiu da lista; fica como falha")
+            updateLinkStatus(currentIndex, "error_env")
+            addToHistory(atual, "error_env")
+            currentIndex++
+            attempt = 1
+        }
+        if (currentIndex >= linkList.size) {
+            linkList.add(key)
+            linkItems.add(LinkItem(linkList.size, key))
+            runOnUiThread { linkAdapter.notifyItemInserted(linkItems.size - 1) }
+        }
+        listPickFails = 0
+        applyServiceMode()   // mensagem intercalada desta conversa (a chave dela já existe)
+        RunRuntime.currentLink = key
+        RunRuntime.currentPkg = selectedPackage
+        RunRuntime.groupSeq = System.currentTimeMillis()
+        RunRuntime.groupDone = false
+        RunRuntime.step = "abrindo a conversa ${currentIndex + 1}"
+        persistRun("GROUP", groupBudgetMs())
+        RunLog.add(
+            this,
+            "▶ ${Phase.label(phase)} ${currentIndex + 1}: ${nome.take(50)}" + (if (attempt > 1) " (tentativa $attempt/$MAX_ATTEMPTS)" else "")
+        )
+        runOnUiThread {
+            if (currentIndex < linkItems.size) {
+                linkItems[currentIndex].status = "current"
+                linkItems[currentIndex].countdown = ""
+                linkAdapter.notifyItemChanged(currentIndex)
+                recyclerLinks.scrollToPosition(currentIndex)
+            }
+            progressBar.max = linkList.size
+            progressBar.progress = currentIndex
+            tvProgress.text = "${currentIndex + 1} conversas"
+            tvCountdown.text = "💬 Abrindo a conversa..."
+        }
+        refreshWakeLock()
+        return true
+    }
+
+    /** A busca na lista acabou sem conversa para tratar: "fim" (chegou em ontem/hoje), "tentar" (de novo daqui a pouco) ou "pausar". */
+    fun onListEnded(seq: Long, motivo: String, tipo: String) {
+        if (seq != listSeq || !runActive || RunRuntime.lista == null) return
+        listSeq = 0L
+        if (isPaused) return
+        when (tipo) {
+            "fim" -> {
+                if (currentIndex < linkList.size) {
+                    // a conversa que estava sendo refeita não está mais na lista
+                    updateLinkStatus(currentIndex, "error_env")
+                    addToHistory(linkList[currentIndex], "error_env")
+                    currentIndex++
+                }
+                RunLog.add(this, "✔ ${Phase.label(phase)}: $motivo")
+                finishOrChain()
+            }
+            "pausar" -> pauseRun(motivo)
+            else -> {
+                listPickFails++
+                if (listPickFails >= 3) {
+                    listPickFails = 0
+                    pauseRun("Pela lista: $motivo")
+                    return
+                }
+                RunLog.add(this, "↻ ${Phase.label(phase)}: $motivo. Tento de novo em 10 s ($listPickFails/3)")
+                RunRuntime.step = "tentando de novo em 10 s"
+                persistRun("WAIT", 70_000L)
+                startCountdown(10_000L, currentIndex) { openNextLink() }
+            }
+        }
+    }
+
+    /** Resumo da rodada pela lista (registro, painel e notificação). */
+    private fun listSummary(): String {
+        fun c(vararg s: String): Int = linkItems.count { it.status in s }
+        // singular/plural: "1 grupo", "2 grupos"
+        fun q(n: Int, um: String, varios: String): String = "$n " + (if (n == 1) um else varios)
+        val teste = RunRuntime.lista?.test == true
+        val partes = mutableListOf<String>()
+        if (teste) {
+            partes.add("enviaria em " + q(c("t_send"), "grupo", "grupos"))
+            partes.add("perguntaria a " + q(c("t_ask"), "pessoa", "pessoas"))
+            partes.add("sairia de " + q(c("t_leave"), "grupo", "grupos") + " e " + q(c("t_leavec"), "comunidade", "comunidades"))
+        } else {
+            partes.add("💬 " + q(c("message_sent"), "grupo", "grupos"))
+            partes.add("🙋 " + q(c("asked"), "pessoa", "pessoas"))
+            partes.add("🚪 saiu de " + q(c("left_group"), "grupo", "grupos") + " e " + q(c("left_community"), "comunidade", "comunidades"))
+        }
+        partes.add("⏭ " + q(c("skip_person", "skip_other", "admin_only"), "pulada", "puladas"))
+        partes.add("❌ " + q(c("error", "error_env", "invalid"), "falha", "falhas"))
+        return q(linkItems.size, "conversa", "conversas") + ": " + partes.joinToString(", ")
     }
 
     /** Painel: Verificar WhatsApp. Abre cada WhatsApp instalado, olha a tela (banido? sem conta? funcionando?) e volta. */
@@ -1122,7 +1317,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Marca o início de uma fase: liga o serviço que mantém tudo vivo e salva o primeiro retrato. */
-    private fun beginRun(newPhase: String, message: String) {
+    private fun beginRun(newPhase: String, message: String, lista: ListaOpts? = null) {
+        // rodada pela lista (só quando vem [lista]); qualquer outra rodada desliga o modo lista que tenha sobrado
+        RunRuntime.lista = lista
+        StorageManager.saveLista(this, lista)
         phase = newPhase
         lastRunPhase = newPhase
         runMessage = message
@@ -1146,13 +1344,15 @@ class MainActivity : AppCompatActivity() {
         ForegroundService.clearAlert(this)
         applyServiceMode()
         RunRuntime.currentPkg = selectedPackage
-        RunLog.add(this, "▶ Iniciado: ${Phase.label(phase)} (${linkList.size} grupos, ${appName(selectedPackage)})")
+        if (lista != null) RunLog.add(this, "▶ Iniciado: ${Phase.label(phase)} (${appName(selectedPackage)})")
+        else RunLog.add(this, "▶ Iniciado: ${Phase.label(phase)} (${linkList.size} grupos, ${appName(selectedPackage)})")
         persistRun("WAIT", 60_000L)
     }
 
     /** Garante que o serviço de acessibilidade está no modo da fase atual (ele perde o modo se reiniciar). */
     private fun applyServiceMode() {
         val svc = GroupJoinerService.serviceInstance ?: return
+        svc.setListMode(if (phase == Phase.MESSAGES) RunRuntime.lista else null)
         when (phase) {
             Phase.MESSAGES -> {
                 svc.setCheckApproval(false)
@@ -1212,14 +1412,18 @@ class MainActivity : AppCompatActivity() {
         val extra = if (phase == Phase.MESSAGES && runMessage.contains("@todos", ignoreCase = true)) 30_000L else 0L
         // mandar a foto antes (anexar, galeria, escolher, enviar) leva até uns 2 minutos a mais
         val foto = if (phase == Phase.MESSAGES && PhotoStore.isActive(this)) 120_000L else 0L
-        return base + extra + foto
+        // pela lista: abrir a tela de dados, sair e apagar o grupo
+        val lista = if (RunRuntime.lista != null) 90_000L else 0L
+        return base + extra + foto + lista
     }
 
     fun openNextLink() {
         if (isPaused) return
         processed = false
+        val pelaLista = RunRuntime.lista != null && phase == Phase.MESSAGES
 
-        if (currentIndex >= linkList.size) {
+        // pela lista não há fim da lista de links: quem diz que acabou é o serviço (chegou nas conversas de ontem)
+        if (!pelaLista && currentIndex >= linkList.size) {
             finishOrChain()
             return
         }
@@ -1232,6 +1436,11 @@ class MainActivity : AppCompatActivity() {
 
         // tela apagada ou bloqueada: não abre o WhatsApp agora
         if (!screenReadyOrWait()) return
+
+        if (pelaLista) {
+            openNextFromList()
+            return
+        }
 
         val link = linkList[currentIndex]
 
@@ -1396,8 +1605,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun finishRun(joined: Int, waiting: Int, failed: Int, msgSent: Int) {
         val fase = phase
-        ListasPainel.enviar(this, fase, selectedPackage, linkList, statusesParaPainel())   // painel online: resultado de cada grupo
+        // rodada pela lista: não há links para as listas do painel (as conversas não são links)
+        val pelaLista = RunRuntime.lista != null
+        val rotulo = Phase.label(fase)
+        val resumoLista = if (pelaLista) listSummary() else ""
+        if (!pelaLista) ListasPainel.enviar(this, fase, selectedPackage, linkList, statusesParaPainel())   // painel online: resultado de cada grupo
         PanelClient.setLastRun(this, runSummaryText("Concluída"))
+        RunRuntime.lista = null
+        StorageManager.saveLista(this, null)
+        GroupJoinerService.serviceInstance?.setListMode(null)
         RunRuntime.step = ""
         runActive = false
         isRunning = false
@@ -1415,12 +1631,14 @@ class MainActivity : AppCompatActivity() {
         ForegroundService.stop(this)
         ForegroundService.clearAlert(this)
         clearScreenFlags()
-        RunLog.add(this, "✔ Concluído (${Phase.label(fase)}): ✅$joined entraram, 💬$msgSent mensagens, ⏳$waiting aguardando, ❌$failed falhas")
+        if (pelaLista) RunLog.add(this, "✔ Concluído ($rotulo): $resumoLista")
+        else RunLog.add(this, "✔ Concluído ($rotulo): ✅$joined entraram, 💬$msgSent mensagens, ⏳$waiting aguardando, ❌$failed falhas")
         renderIdleStatus()
         updateRunBanner()
         PanelClient.beat(this, true)   // painel online: rodada concluída (o celular passa a ocioso com o resumo)
         if (switchNotifications.isChecked) {
-            if (fase == Phase.MESSAGES) sendFinishedNotification("💬 $msgSent mensagens enviadas  ❌ $failed falharam")
+            if (pelaLista) sendFinishedNotification("📜 $resumoLista")
+            else if (fase == Phase.MESSAGES) sendFinishedNotification("💬 $msgSent mensagens enviadas  ❌ $failed falharam")
             else sendFinishedNotification("✅ $joined entrou  ⏳ $waiting aguardando  ❌ $failed falhou")
         }
     }
@@ -1455,6 +1673,12 @@ class MainActivity : AppCompatActivity() {
         zerarSemResposta()
 
         val link = if (currentIndex < linkList.size) linkList[currentIndex] else ""
+
+        // rodada pela lista: cada conversa só fica registrada (não vai para o Retentar: a "chave" não é um link)
+        if (RunRuntime.lista != null && phase == Phase.MESSAGES) {
+            onListItemProcessed(status, link)
+            return
+        }
 
         when (status) {
             "approved" -> {
@@ -1508,6 +1732,36 @@ class MainActivity : AppCompatActivity() {
         if (status == "already_member" && !isPhase2) scheduleNext(pausaMs = 5_000L) else scheduleNext()
     }
 
+    /** Rodada pela lista: resultado de uma conversa (registra, avisa no registro e segue para a próxima última da lista). */
+    private fun onListItemProcessed(status: String, key: String) {
+        updateLinkStatus(currentIndex, status)
+        addToHistory(key, status)
+        if (status in setOf("message_sent", "asked", "left_group", "left_community", "admin_only", "t_send", "t_ask", "t_leave", "t_leavec")) {
+            WaHealth.set(this, selectedPackage, WaHealth.OK)
+        }
+        if (status == "message_sent") MessageVariants.commitSent(this, runMessage)
+        val marcacao = RunRuntime.mentionNote
+        RunLog.add(
+            this,
+            "${StatusInfo.icon(status)} ${Phase.label(phase)} ${currentIndex + 1}: ${key.take(60)} → ${StatusInfo.text(status)}" +
+                (if (marcacao.isNotEmpty()) " · $marcacao" else "")
+        )
+        // tela da conversa não reconhecida várias vezes seguidas: algo mudou no WhatsApp; pausa em vez de passar por todas
+        listErrors = if (status == "error") listErrors + 1 else 0
+        if (listErrors >= 5) {
+            listErrors = 0
+            currentIndex++
+            pauseRun("Pela lista: 5 conversas seguidas em que não reconheci a tela (veja o Registro)")
+            return
+        }
+        // depois de enviar, a pausa de sempre entre grupos (Config); sair, testar ou pular não precisa esperar
+        when (status) {
+            "message_sent", "asked" -> scheduleNext()
+            "left_group", "left_community" -> scheduleNext(pausaMs = 3_000L)
+            else -> scheduleNext(pausaMs = 2_000L)
+        }
+    }
+
     /** Falha por causa do ambiente: tenta o mesmo grupo de novo (até MAX_ATTEMPTS); depois marca e segue. */
     private fun handleEnvRetry(motivo: String) {
         val n = currentIndex + 1
@@ -1527,7 +1781,7 @@ class MainActivity : AppCompatActivity() {
         }
         // desistiu deste grupo
         RunLog.add(this, "⚠ ${Phase.label(phase)} $n/${linkList.size}: falhou $MAX_ATTEMPTS vezes ($motivo). Marquei como falha e sigo")
-        failedLinks.add(Pair(currentIndex, link))
+        if (RunRuntime.lista == null) failedLinks.add(Pair(currentIndex, link))   // pela lista não há link para retentar
         updateLinkStatus(currentIndex, "error_env")
         addToHistory(link, "error_env")
         attempt = 1
@@ -1574,11 +1828,12 @@ class MainActivity : AppCompatActivity() {
         }
         val nextIdx = currentIndex + 1
         currentIndex++
-        RunRuntime.step = "pausa de ${delay / 1000} s antes do próximo grupo"
+        val pelaLista = RunRuntime.lista != null
+        RunRuntime.step = "pausa de ${delay / 1000} s antes " + (if (pelaLista) "da próxima conversa" else "do próximo grupo")
         persistRun("WAIT", delay + 60_000L)
         runOnUiThread {
             progressBar.progress = currentIndex
-            tvProgress.text = "$currentIndex/${linkList.size}"
+            tvProgress.text = if (pelaLista) "$currentIndex conversas" else "$currentIndex/${linkList.size}"
         }
         startCountdown(delay, nextIdx) { openNextLink() }
     }
@@ -1653,6 +1908,10 @@ class MainActivity : AppCompatActivity() {
     /** Resumo de uma linha da rodada (vai para o painel online e fica no cartão do celular quando ele fica ocioso). */
     private fun runSummaryText(prefix: String): String {
         val total = linkItems.size
+        if (RunRuntime.lista != null && phase == Phase.MESSAGES) {
+            val hora = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+            return "$prefix · ${Phase.label(phase)} · ${listSummary()} · $hora"
+        }
         if (total == 0) return prefix
         val ok = linkItems.count { it.status == "joined" || it.status == "message_sent" || it.status == "already_member" }
         val wait = linkItems.count { it.status == "requested" }
@@ -1733,11 +1992,19 @@ class MainActivity : AppCompatActivity() {
      * O que já foi feito continua feito; o que faltava não é processado e nada recomeça sozinho.
      */
     private fun stopRun(reason: String) {
-        // painel online: o que foi feito até aqui vai para a lista (os grupos que faltaram vão como "não feito")
-        if ((runActive || isRunning) && !scanInProgress) ListasPainel.enviar(this, phase, selectedPackage, linkList, statusesParaPainel())
+        // painel online: o que foi feito até aqui vai para a lista (os grupos que faltaram vão como "não feito");
+        // a rodada pela lista não tem links, então não vai para as listas
+        if ((runActive || isRunning) && !scanInProgress && RunRuntime.lista == null) {
+            ListasPainel.enviar(this, phase, selectedPackage, linkList, statusesParaPainel())
+        }
         cancelRunTimers()
         // painel online: guarda o resumo da rodada que está sendo finalizada (só se havia uma)
         if (runActive || isRunning) PanelClient.setLastRun(this, runSummaryText("Finalizada"))
+        if (RunRuntime.lista != null) RunLog.add(this, "📜 ${Phase.label(phase)} até aqui: ${listSummary()}")
+        RunRuntime.lista = null
+        StorageManager.saveLista(this, null)
+        GroupJoinerService.serviceInstance?.setListMode(null)
+        listSeq = 0L
         RunRuntime.step = ""
         RunRuntime.scanning = false
         // escaneamento em andamento: cancela também (o serviço derruba tudo o que estava agendado)
@@ -1797,7 +2064,8 @@ class MainActivity : AppCompatActivity() {
         if (scanInProgress) return "🔍 Escaneando as conversas do ${appName(selectedPackage)}"
         val total = linkList.size
         val pos = minOf(currentIndex + 1, total)
-        val base = "${Phase.label(phase)} · grupo $pos de $total · ${appName(selectedPackage)}"
+        val base = if (RunRuntime.lista != null) "${Phase.label(phase)} · conversa ${currentIndex + 1} · ${appName(selectedPackage)}"
+        else "${Phase.label(phase)} · grupo $pos de $total · ${appName(selectedPackage)}"
         return when {
             pauseReason.isNotEmpty() -> "⚠ $pauseReason — $base"
             isPaused -> "⏸ Pausado — $base"
@@ -2019,6 +2287,12 @@ class MainActivity : AppCompatActivity() {
 
     /** Reconstrói na memória o processo salvo (fase, lista, resultados, posição). */
     private fun restoreRun(snap: RunSnapshot) {
+        // rodada pela lista: as opções ficaram guardadas à parte; só valem se o retrato for de uma (as "chaves" não são links)
+        val listaSalva = StorageManager.loadLista(this)
+        val ehLista = listaSalva != null && snap.phase == Phase.MESSAGES && snap.links.none { it.startsWith("http") }
+        RunRuntime.lista = if (ehLista) listaSalva else null
+        if (!ehLista && listaSalva != null) StorageManager.saveLista(this, null)
+        listSeq = 0L
         phase = snap.phase
         lastRunPhase = snap.phase
         linkList = snap.links.toMutableList()
@@ -2047,20 +2321,23 @@ class MainActivity : AppCompatActivity() {
         isPhase2 = snap.phase == Phase.MESSAGES
         isCheckingApproval = snap.phase == Phase.APPROVAL
         failedLinks.clear()
-        snap.statuses.forEachIndexed { i, s ->
-            if (s == "invalid" || s == "error" || s == "error_env" || s == "admin_only") failedLinks.add(Pair(i, snap.links[i]))
+        if (!ehLista) {
+            snap.statuses.forEachIndexed { i, s ->
+                if (s == "invalid" || s == "error" || s == "error_env" || s == "admin_only") failedLinks.add(Pair(i, snap.links[i]))
+            }
         }
         RunRuntime.currentLink = linkList.getOrNull(currentIndex)
         RunRuntime.currentPkg = selectedPackage
         applyServiceMode()
-        tvLinkListTitle.text = when (snap.phase) {
-            Phase.MESSAGES -> "💬 Enviando mensagens (${linkList.size})"
-            Phase.APPROVAL -> "🔍 Verificando aprovacoes (${linkList.size})"
+        tvLinkListTitle.text = when {
+            ehLista -> "📜 Pela lista de conversas" + (if (listaSalva?.test == true) " (teste)" else "") + " (${linkList.size})"
+            snap.phase == Phase.MESSAGES -> "💬 Enviando mensagens (${linkList.size})"
+            snap.phase == Phase.APPROVAL -> "🔍 Verificando aprovacoes (${linkList.size})"
             else -> "Grupos (${linkList.size})"
         }
         progressBar.max = linkList.size
         progressBar.progress = currentIndex
-        tvProgress.text = "${minOf(currentIndex + 1, linkList.size)}/${linkList.size}"
+        tvProgress.text = if (ehLista) "$currentIndex conversas" else "${minOf(currentIndex + 1, linkList.size)}/${linkList.size}"
         btnStart.isEnabled = false
         btnPause.visibility = View.VISIBLE
         btnRetry.visibility = View.GONE

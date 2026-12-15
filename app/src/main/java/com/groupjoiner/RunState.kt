@@ -8,7 +8,8 @@ object Phase {
 
     fun label(p: String): String = when (p) {
         JOIN -> "ENTRADA"
-        MESSAGES -> "MENSAGENS"
+        // a rodada pela lista de conversas é uma fase de mensagens que anda pela lista do WhatsApp (sem links)
+        MESSAGES -> RunRuntime.lista?.let { if (it.test) "PELA LISTA (TESTE)" else "PELA LISTA" } ?: "MENSAGENS"
         APPROVAL -> "VERIFICAÇÃO"
         else -> p
     }
@@ -46,8 +47,21 @@ fun RunSnapshot.summaryLine(): String {
     return if (pauseReason.isNotEmpty()) "⚠ $pauseReason — $base" else base
 }
 
+/**
+ * Rodada PELA LISTA de conversas (painel, feat 10): o app desce a lista do WhatsApp até o fim, entra na ÚLTIMA conversa e age;
+ * depois pega a nova última, e assim por diante, até chegar nas conversas de ontem. Grupo em que dá para escrever recebe a
+ * mensagem; grupo em que só admin envia: sai e apaga; comunidade: sai; conversa com pessoa: a pergunta (uma vez só por pessoa).
+ */
+data class ListaOpts(
+    val test: Boolean,      // só testar: entra, olha e diz o que faria, sem enviar nem sair de nada
+    val leave: Boolean,     // sair (e apagar) dos grupos em que só admin envia e sair das comunidades
+    val persons: Boolean,   // mandar a pergunta nas conversas com pessoas
+    val ask: String         // a pergunta para as pessoas
+)
+
 /** Dados que valem enquanto o processo do app estiver vivo (a tela do app pode morrer, isto não). */
 object RunRuntime {
+    @Volatile var lista: ListaOpts? = null     // rodada pela lista de conversas em andamento (null = rodada de sempre, pelos links)
     @Volatile var currentLink: String? = null
     @Volatile var currentPkg: String = ""      // WhatsApp (normal ou Business) que está tratando o grupo atual
     @Volatile var leftChatOk: Boolean = true   // false = não deu para confirmar que saímos do chat anterior (o próximo grupo não escreve às cegas)

@@ -40,7 +40,7 @@ object PanelClient {
     // 5 = trocar o WhatsApp no meio do envio; 4 = texto como legenda da foto; 3 = foto pelo teclado do On Groups, mensagens
     // intercaladas, estado dos WhatsApp e "Verificar WhatsApp" (2 era a foto pela galeria, que não funcionou).
     // O painel só manda o que o app avisa que sabe fazer.
-    const val FEATURE_LEVEL = 9
+    const val FEATURE_LEVEL = 10   // 10 = rodada pela lista de conversas
     private const val MIN_GAP_MS = 6_000L     // sinais comuns: no máximo um a cada 6 s
     private const val FORCED_GAP_MS = 1_500L  // sinais importantes (fim de rodada, app aberto): no máximo um a cada 1,5 s
 
@@ -327,14 +327,45 @@ object PanelClient {
             o.put("total", total)
             o.put("current", minOf(snap.index + 1, total))
             o.put("done", feitos.size)
-            o.put(
-                "counts",
-                JSONObject()
-                    .put("ok", feitos.count { it == "joined" || it == "message_sent" || it == "already_member" })
-                    .put("wait", feitos.count { it == "requested" || it == "pending" })
-                    .put("bad", feitos.count { it == "invalid" || it == "error" || it == "error_env" || it == "admin_only" })
-                    .put("skipped", feitos.count { it == "skipped_recent" })
-            )
+            // rodada pela lista de conversas: o painel mostra "Pela lista" com o que foi feito em cada tipo de conversa
+            val lo = RunRuntime.lista ?: StorageManager.loadLista(ctx)?.takeIf { snap.phase == Phase.MESSAGES && snap.links.none { l -> l.startsWith("http") } }
+            if (lo == null) {
+                o.put(
+                    "counts",
+                    JSONObject()
+                        .put("ok", feitos.count { it == "joined" || it == "message_sent" || it == "already_member" })
+                        .put("wait", feitos.count { it == "requested" || it == "pending" })
+                        .put("bad", feitos.count { it == "invalid" || it == "error" || it == "error_env" || it == "admin_only" })
+                        .put("skipped", feitos.count { it == "skipped_recent" })
+                )
+            } else {
+                // pela lista, os números do dia (e o limite por dia) contam só mensagens que SAÍRAM: a dos grupos e a pergunta.
+                // O teste não conta nada; sair, apagar e pular não são mensagens.
+                val conta = !lo.test
+                o.put(
+                    "counts",
+                    JSONObject()
+                        .put("ok", if (conta) feitos.count { it == "message_sent" || it == "asked" } else 0)
+                        .put("wait", 0)
+                        .put("bad", if (conta) feitos.count { it == "invalid" || it == "error" || it == "error_env" } else 0)
+                        .put("skipped", if (conta) feitos.count { it == "skip_person" || it == "skip_other" || it == "admin_only" } else 0)
+                )
+            }
+            if (lo != null) {
+                o.put(
+                    "lista",
+                    JSONObject()
+                        .put("test", lo.test)
+                        .put("persons", lo.persons)
+                        .put("leave", lo.leave)
+                        .put("sent", feitos.count { it == "message_sent" || it == "t_send" })
+                        .put("asked", feitos.count { it == "asked" || it == "t_ask" })
+                        .put("left", feitos.count { it == "left_group" || it == "t_leave" })
+                        .put("leftC", feitos.count { it == "left_community" || it == "t_leavec" })
+                        .put("skipped", feitos.count { it == "skip_person" || it == "skip_other" || it == "admin_only" })
+                        .put("fail", feitos.count { it == "error" || it == "error_env" || it == "invalid" })
+                )
+            }
             o.put("pauseReason", snap.pauseReason)
             // pergunta aberta (só com o envio andando): muitos grupos seguidos sem resposta; o painel mostra Pausar / Continuar
             if (snap.pauseReason.isEmpty() && RunRuntime.askNoResp > 0) {
