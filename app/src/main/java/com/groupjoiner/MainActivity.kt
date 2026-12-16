@@ -1099,6 +1099,12 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
+    /** A busca na lista ainda está descendo (lista grande): o vigia do app espera mais 5 min antes de achar que travou. */
+    fun onListProgress(seq: Long) {
+        if (seq != listSeq || !runActive || isPaused || RunRuntime.lista == null) return
+        persistRun("WAIT", 300_000L)
+    }
+
     /** A busca na lista acabou sem conversa para tratar: "fim" (chegou na data de corte), "tentar" (de novo daqui a pouco) ou "pausar". */
     fun onListEnded(seq: Long, motivo: String, tipo: String) {
         if (seq != listSeq || !runActive || RunRuntime.lista == null) return

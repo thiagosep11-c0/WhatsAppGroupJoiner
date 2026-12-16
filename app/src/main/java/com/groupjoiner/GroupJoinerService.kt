@@ -2013,18 +2013,25 @@ class GroupJoinerService : AccessibilityService() {
         return null
     }
 
-    /** A lista principal da tela: o RecyclerView/ListView com mais itens. */
+    /**
+     * A lista principal da tela: o RecyclerView/ListView com mais itens entre os que APARECEM na tela. O WhatsApp deixa as
+     * listas das outras abas carregadas fora da tela; elas só valem se nenhuma lista aparecer.
+     */
     private fun findListNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         var best: AccessibilityNodeInfo? = null
+        var bestVis: AccessibilityNodeInfo? = null
         val q = ArrayDeque<AccessibilityNodeInfo>()
         q.add(root)
         while (q.isNotEmpty()) {
             val n = q.removeFirst()
             val cls = n.className?.toString() ?: ""
-            if ((cls.contains("RecyclerView") || cls.contains("ListView")) && n.childCount > (best?.childCount ?: -1)) best = n
+            if (cls.contains("RecyclerView") || cls.contains("ListView")) {
+                if (n.childCount > (best?.childCount ?: -1)) best = n
+                if (n.isVisibleToUser && n.childCount > (bestVis?.childCount ?: -1)) bestVis = n
+            }
             for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(it) }
         }
-        return best
+        return bestVis ?: best
     }
 
     /** Botão de filtro (chip) pelo texto; não procura dentro da lista de conversas. */
@@ -2279,6 +2286,15 @@ class GroupJoinerService : AccessibilityService() {
     private var listCurName = ""            // nome da conversa aberta agora (como estava na lista)
     private var listSub = ""                // subtítulo do topo da conversa ("online", "Ana, Bruno, Você"...)
     private var listKind = ""               // o que a conversa aberta é: group, community, person, broadcast
+    private var listScrolls = 0             // quantas vezes a lista desceu nesta busca
+    private var listStill = 0               // tentativas seguidas em que a lista não desceu (o WhatsApp pode estar carregando mais)
+    private var listBottomKey = ""          // a conversa mais de baixo na tentativa anterior (para saber se a lista andou)
+    private var listProgressAt = 0L         // última vez que avisei a tela do app de que a descida está andando (vigia)
+    private var listFirst = false           // 1ª conversa da rodada: escreve no Registro como foi a descida
+    private var listTabNote = ""            // o que achei da aba Conversas (vai para o Registro)
+    private var listChipNote = ""           // o que achei do filtro Todas (vai para o Registro)
+    private var listTabTapped = false
+    private var listRedo = 0                // 1ª conversa: quantas vezes desci a lista de novo (parou sem mostrar o fim)
 
     private val DATE_UNKNOWN = -1
     private val DATE_OLD = 0
@@ -2287,6 +2303,15 @@ class GroupJoinerService : AccessibilityService() {
 
     private class ListRow(val idx: Int, val name: String, val date: String, val kind: Int, val pinned: Boolean, val top: Int) {
         val key: String get() = "$name · $date"
+    }
+
+    /**
+     * A lista de conversas lida da tela: o nó dela, as linhas que são conversas, se o aviso da criptografia (o último item da
+     * lista) está aparecendo e um resumo curto para o Registro (que lista foi usada e quantas outras havia).
+     */
+    private class ChatList(val node: AccessibilityNodeInfo, val rows: List<ListRow>, val footer: Boolean, val resumo: String) {
+        /** A conversa mais de baixo na tela. */
+        val bottom: ListRow? get() = rows.maxByOrNull { it.top }
     }
 
     fun setListMode(o: ListaOpts?) {
@@ -2313,11 +2338,26 @@ class GroupJoinerService : AccessibilityService() {
         listCurName = ""
         listSub = ""
         listKind = ""
+        listScrolls = 0
+        listStill = 0
+        listBottomKey = ""
+        listProgressAt = System.currentTimeMillis()
+        listFirst = done.isEmpty()
+        listTabNote = ""
+        listChipNote = ""
+        listTabTapped = false
+        listRedo = 0
+        listArmTimeout()
+        setStep("abrindo a lista de conversas")
+        scheduleList(2_500L) { listPrepare(1) }
+    }
+
+    /** Prazo da busca: 4 min sem a lista andar. Cada vez que a lista desce o prazo recomeça (lista grande leva tempo). */
+    private fun listArmTimeout() {
+        listTimeout?.let { handler.removeCallbacks(it) }
         val t = Runnable { if (listBusy) listEnd("não achei a próxima conversa na lista em 4 min", "tentar") }
         listTimeout = t
         handler.postDelayed(t, 240_000L)
-        setStep("abrindo a lista de conversas")
-        scheduleList(2_500L) { listPrepare(1) }
     }
 
     private fun listLaunch() {
@@ -2383,10 +2423,28 @@ class GroupJoinerService : AccessibilityService() {
         }
         // conversas selecionadas (toque longo que ficou): Voltar tira a seleção (senão tocar numa conversa só marca ela)
         val selecao = listSelectionMode(root)
-        val list = if (selecao) null else findListNode(root)
-        val linhas = if (list != null) readListRows(list) else emptyList()
-        safeRecycle(list)
+        // dentro de uma conversa as mensagens também têm hora (parecem conversas): ali não é a lista, então volta
+        val naConversa = !selecao && estaNaConversa(root)
+        val chats = if (selecao || naConversa) null else listFindChats(root)
+        val linhas = chats?.rows ?: emptyList()
+        safeRecycle(chats?.node)
         if (linhas.isNotEmpty()) {
+            // Atualizações (canais), Comunidades e Ligações também têm listas com hora: com OUTRA aba ligada, vai para Conversas (uma vez)
+            val outra = if (listTabTapped) null else listOtherTabSelected(root)
+            if (outra != null) {
+                listTabTapped = true
+                val aba = listFindTab(root, listOf("conversas", "chats"))
+                if (aba != null) {
+                    listTabNote = "estava na aba $outra: toquei em Conversas"
+                    listClick(aba, "aba Conversas")
+                } else {
+                    listTabNote = "estava na aba $outra: apertei Voltar"
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+                safeRecycle(root)
+                scheduleList(1_500L) { listPrepare(attempt + 1) }
+                return
+            }
             safeRecycle(root)
             RunRuntime.leftChatOk = true   // a lista de conversas está na tela: nenhuma conversa ficou aberta
             listChip()
@@ -2399,7 +2457,7 @@ class GroupJoinerService : AccessibilityService() {
             return
         }
         // em outra aba (Atualizações, Comunidades, Ligações): toca em Conversas; numa conversa ou tela de dados: volta
-        val aba = if (selecao) null else findChip(root, listOf("conversas", "chats"))
+        val aba = if (selecao || naConversa) null else listFindTab(root, listOf("conversas", "chats"))
         if (aba != null && attempt % 2 == 1) listClick(aba, "aba Conversas") else performGlobalAction(GLOBAL_ACTION_BACK)
         safeRecycle(root)
         scheduleList(1_500L) { listPrepare(attempt + 1) }
@@ -2432,17 +2490,96 @@ class GroupJoinerService : AccessibilityService() {
             return
         }
         var tocou = false
-        val chip = findChip(root, listOf("todas", "all"))
+        // nas versões novas do WhatsApp os filtros ficam no começo da própria lista (e rolam junto com ela)
+        val chip = findChip(root, listOf("todas", "all")) ?: listFindChipInList(root, listOf("todas", "all"))
         if (chip != null) {
             val pai = chip.parent
             val ligado = chip.isChecked || chip.isSelected || (pai != null && (pai.isChecked || pai.isSelected))
             if (!ligado) tocou = listClick(chip, "filtro Todas")
+            listChipNote = if (ligado) "filtro Todas ligado" else if (tocou) "liguei o filtro Todas" else "não consegui ligar o filtro Todas"
+        } else {
+            listChipNote = "filtro Todas não apareceu na tela"
         }
         safeRecycle(root)
         scheduleList(if (tocou) 1_500L else 300L) { listToBottom(0) }
     }
 
-    /** Desce a lista até o fim (a conversa mais antiga fica embaixo). */
+    /** Filtro (chip) pelo texto também DENTRO da lista; só vale o que tem jeito de filtro (marcável), não o nome de uma conversa. */
+    private fun listFindChipInList(root: AccessibilityNodeInfo, nomes: List<String>): AccessibilityNodeInfo? {
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var vistos = 0
+        while (q.isNotEmpty() && vistos < 800) {
+            val n = q.removeFirst()
+            vistos++
+            val t = norm((n.text?.toString() ?: "").trim())
+            val d = norm((n.contentDescription?.toString() ?: "").trim())
+            if (t in nomes || d in nomes) {
+                val cls = n.className?.toString() ?: ""
+                val pai = n.parent
+                val jeitoDeFiltro = n.isCheckable || cls.contains("Chip") || cls.contains("CompoundButton") ||
+                    cls.contains("RadioButton") || cls.contains("ToggleButton") || (pai != null && pai.isCheckable)
+                if (jeitoDeFiltro) return n
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(it) }
+        }
+        return null
+    }
+
+    /** O rótulo de um item da tela para comparar com o nome de uma aba: o texto, ou a descrição até a vírgula ("Atualizações, 3 novas"). */
+    private fun listLabel(n: AccessibilityNodeInfo): String {
+        val t = norm((n.text?.toString() ?: "").trim())
+        if (t.isNotEmpty()) return t
+        return norm((n.contentDescription?.toString() ?: "").substringBefore(',').trim())
+    }
+
+    /** Uma aba de baixo pelo nome (Conversas...), fora das listas; só vale o que dá para tocar. */
+    private fun listFindTab(root: AccessibilityNodeInfo, nomes: List<String>): AccessibilityNodeInfo? {
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var vistos = 0
+        while (q.isNotEmpty() && vistos < 800) {
+            val n = q.removeFirst()
+            vistos++
+            val cls = n.className?.toString() ?: ""
+            if (cls.contains("RecyclerView") || cls.contains("ListView")) continue
+            if (listLabel(n) in nomes && (n.isClickable || n.parent?.isClickable == true)) return n
+            for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(it) }
+        }
+        return null
+    }
+
+    /** A aba de baixo que está ligada, se NÃO for Conversas (Atualizações, Comunidades, Ligações, Ferramentas); null = Conversas ou não sei. */
+    private fun listOtherTabSelected(root: AccessibilityNodeInfo): String? {
+        val outras = setOf(
+            "atualizacoes", "updates", "status", "comunidades", "communities", "ligacoes", "chamadas", "calls", "ferramentas", "tools"
+        )
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var vistos = 0
+        while (q.isNotEmpty() && vistos < 800) {
+            val n = q.removeFirst()
+            vistos++
+            val cls = n.className?.toString() ?: ""
+            if (cls.contains("RecyclerView") || cls.contains("ListView")) continue
+            if (listLabel(n) in outras) {
+                val pai = n.parent
+                if (n.isSelected || n.isChecked || (pai != null && (pai.isSelected || pai.isChecked))) {
+                    val t = (n.text?.toString() ?: "").trim()
+                    return t.ifEmpty { (n.contentDescription?.toString() ?: "").substringBefore(',').trim() }.take(30)
+                }
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(it) }
+        }
+        return null
+    }
+
+    /**
+     * Desce a lista até o fim (a conversa mais antiga fica embaixo). Quando a lista para de descer, espera um pouco e tenta de
+     * novo (o WhatsApp pode estar carregando mais conversas). É o fim quando ela não anda mais: na 1ª conversa da rodada depois
+     * de 5 tentativas; nas outras (a lista já foi carregada) 1 tentativa com o aviso da criptografia na tela (o último item da
+     * lista) ou 2 sem ele.
+     */
     private fun listToBottom(n: Int) {
         val root = rootInActiveWindow
         if (root == null || root.packageName?.toString() != listPkg) {
@@ -2450,12 +2587,109 @@ class GroupJoinerService : AccessibilityService() {
             listEnd("saí do WhatsApp ao descer a lista", "tentar")
             return
         }
-        if (n == 0) setStep("descendo a lista de conversas")
-        val list = findListNode(root)
-        val moveu = try { list?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) ?: false } catch (e: Exception) { false }
-        safeRecycle(list)
+        if (n == 0) {
+            setStep("descendo a lista de conversas")
+            listScrolls = 0
+            listStill = 0
+        }
+        val chats = listFindChats(root)
+        if (chats == null) {
+            safeRecycle(root)
+            listEnd("não achei a lista de conversas ao descer", "tentar")
+            return
+        }
+        // a conversa mais de baixo agora: se mudou desde a tentativa anterior, a lista desceu
+        val baixo = chats.bottom?.key ?: ""
+        if (n > 0) {
+            if (baixo != listBottomKey) {
+                listScrolls++
+                listStill = 0
+                listArmTimeout()
+                val agora = System.currentTimeMillis()
+                if (agora - listProgressAt > 60_000L) {
+                    listProgressAt = agora
+                    MainActivity.instance?.onListProgress(listSeq)   // lista grande: o vigia do app espera mais
+                }
+            } else {
+                listStill++
+            }
+        }
+        listBottomKey = baixo
+        val moveu = try { chats.node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) } catch (e: Exception) { false }
+        safeRecycle(chats.node)
         safeRecycle(root)
-        if (moveu && n < 400) scheduleList(320L) { listToBottom(n + 1) } else scheduleList(1_000L) { listPick() }
+        val paciencia = if (listFirst) 5 else if (chats.footer) 1 else 2
+        val motivo = when {
+            n >= 3000 -> "parei no limite de rolagens"
+            listStill >= paciencia -> if (chats.footer) "cheguei no fim da lista" else "a lista parou de descer; tentei $paciencia vezes"
+            else -> ""
+        }
+        if (motivo.isEmpty()) {
+            // andando: segue logo; parada (fim do que o WhatsApp já carregou): espera ele carregar mais e tenta de novo
+            scheduleList(if (moveu && listStill == 0) 350L else if (listFirst) 1_500L else 1_200L) { listToBottom(n + 1) }
+            return
+        }
+        if (listFirst) {
+            // 1ª conversa da rodada: o Registro mostra até onde a lista desceu (para saber o que houve se parar cedo).
+            // Linhas curtas: o painel guarda até 220 letras de cada linha.
+            val partes = mutableListOf("desci $listScrolls " + (if (listScrolls == 1) "tela" else "telas") + " ($motivo)")
+            partes.add("última conversa: " + (chats.bottom?.date?.let { "\"${it.take(20)}\"" } ?: "nenhuma reconhecida"))
+            if (listRedo == 0 && listTabNote.isNotEmpty()) partes.add(listTabNote)
+            if (listRedo == 0 && listChipNote.isNotEmpty()) partes.add(listChipNote)
+            RunLog.add(applicationContext, (if (listRedo > 0) "📜 Lista (de novo): " else "📜 Lista: ") + partes.joinToString(" · "))
+            if (listRedo == 0) RunLog.add(applicationContext, "📜 Lista usada: " + chats.resumo)
+        }
+        scheduleList(1_000L) { listPick() }
+    }
+
+    /**
+     * A lista de conversas da tela. O WhatsApp deixa outras listas carregadas ao mesmo tempo (os filtros; Atualizações,
+     * Comunidades e Ligações fora da tela): vale a lista que APARECE na tela com mais linhas de conversa (nome + data); empate =
+     * a mais alta. Só se nenhuma lista aparecer na tela, fica com a que tem mais conversas.
+     */
+    private fun listFindChats(root: AccessibilityNodeInfo): ChatList? {
+        val todas = mutableListOf<AccessibilityNodeInfo>()
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var vistos = 0
+        while (q.isNotEmpty() && vistos < 5000) {
+            val n = q.removeFirst()
+            vistos++
+            val cls = n.className?.toString() ?: ""
+            if (cls.contains("RecyclerView") || cls.contains("ListView")) todas.add(n)
+            for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(it) }
+        }
+        if (todas.isEmpty()) return null
+        val b = Rect()
+        val largura = resources.displayMetrics.widthPixels
+        val naTela = todas.filter {
+            it.getBoundsInScreen(b)
+            it.isVisibleToUser && b.width() > 0 && b.height() > 0 && b.right > 0 && (largura <= 0 || b.left < largura)
+        }
+        var melhor: AccessibilityNodeInfo? = null
+        var melhorLinhas: List<ListRow> = emptyList()
+        var melhorRodape = false
+        var melhorAltura = 0
+        var melhorPontos = -1L
+        for (c in naTela.ifEmpty { todas }) {
+            c.getBoundsInScreen(b)
+            val (linhas, rodape) = listParse(c)
+            val pontos = (linhas.size.toLong() shl 24) + b.height().coerceIn(0, 0xFFFFFF)
+            if (pontos > melhorPontos) {
+                melhorPontos = pontos
+                melhor = c
+                melhorLinhas = linhas
+                melhorRodape = rodape
+                melhorAltura = b.height()
+            }
+        }
+        val no = melhor ?: return null
+        val cls = (no.className?.toString() ?: "").substringAfterLast('.')
+        val id = (no.viewIdResourceName ?: "").substringAfterLast('/')
+        val resumo = cls + (if (id.isNotEmpty()) "#$id" else "") + ", ${no.childCount} itens, ${melhorLinhas.size} conversas, " +
+            "${melhorAltura}px" + (if (melhorRodape) ", aviso do fim na tela" else "") +
+            " (listas na tela: ${naTela.size}; fora: ${todas.size - naTela.size})"
+        return ChatList(no, melhorLinhas, melhorRodape, resumo)
     }
 
     /** Escolhe a conversa: a de baixo que ainda não foi vista. Se ela for mais nova que a data de corte, a rodada acabou. */
@@ -2466,15 +2700,16 @@ class GroupJoinerService : AccessibilityService() {
             listEnd("saí do WhatsApp ao ler a lista", "tentar")
             return
         }
-        val list = findListNode(root)
-        if (list == null) {
+        val chats = listFindChats(root)
+        if (chats == null) {
             safeRecycle(root)
             listEnd("não achei a lista de conversas", "tentar")
             return
         }
+        val list = chats.node
         setStep("lendo a lista de conversas")
         val corte = ListaData.corte(listOpts ?: RunRuntime.lista)   // entram as conversas desta data e as mais antigas
-        val linhas = readListRows(list).sortedByDescending { it.top }   // de baixo para cima
+        val linhas = chats.rows.sortedByDescending { it.top }   // de baixo para cima
         for (r in linhas) {
             if (r.key in listDone || r.pinned || listIgnoredName(r.name)) continue
             val dia = if (r.kind == DATE_UNKNOWN) 0 else listDateYmd(r.date)
@@ -2483,6 +2718,14 @@ class GroupJoinerService : AccessibilityService() {
                 continue
             }
             if (dia > corte) {
+                // ainda embaixo e sem o aviso do fim na tela: a lista pode ter parado de descer antes da hora; desce de novo (até 2 vezes)
+                if (listFirst && !chats.footer && listUps == 0 && listRedo < 2) {
+                    listRedo++
+                    safeRecycle(list)
+                    safeRecycle(root)
+                    scheduleList(2_000L) { listToBottom(0) }
+                    return
+                }
                 // daqui para cima as conversas são mais novas que a data da rodada: ficam como estão
                 safeRecycle(list)
                 safeRecycle(root)
@@ -2552,8 +2795,10 @@ class GroupJoinerService : AccessibilityService() {
         return n == "meta ai" || n == "whatsapp" || n.endsWith("(voce)") || n.endsWith("(you)")
     }
 
-    private fun readListRows(list: AccessibilityNodeInfo): List<ListRow> {
+    /** As linhas de uma lista que são conversas (nome + data) e se o aviso da criptografia (o último item da lista) aparece. */
+    private fun listParse(list: AccessibilityNodeInfo): Pair<List<ListRow>, Boolean> {
         val out = mutableListOf<ListRow>()
+        var rodape = false
         val b = Rect()
         for (i in 0 until list.childCount) {
             val row = list.getChild(i) ?: continue
@@ -2561,13 +2806,20 @@ class GroupJoinerService : AccessibilityService() {
             val infos = mutableListOf<NodeInfo>()
             flatten(row, 0, infos)
             safeRecycle(row)
-            val r = parseListRow(i, infos, b.top) ?: continue
+            val r = parseListRow(i, infos, b.top)
+            if (r == null) {
+                // "Suas mensagens pessoais são protegidas com a criptografia de ponta a ponta" fica embaixo da última conversa
+                if (!rodape && infos.any { val t = norm(it.text + " " + it.desc); t.contains("ponta a ponta") || t.contains("end-to-end") }) {
+                    rodape = true
+                }
+                continue
+            }
             if (r.kind == DATE_UNKNOWN && listUnknownDiag.isEmpty()) {
                 listUnknownDiag = infos.take(10).joinToString(" ") { "${it.id.substringAfterLast('/').ifEmpty { "-" }}=${mask(it.text.take(16))}" }
             }
             out.add(r)
         }
-        return out
+        return Pair(out, rodape)
     }
 
     /** Uma linha da lista: nome, data (texto como aparece), tipo da data e se está fixada. null = não é uma conversa. */
