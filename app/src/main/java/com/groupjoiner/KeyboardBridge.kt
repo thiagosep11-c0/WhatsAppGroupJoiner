@@ -9,7 +9,9 @@ import java.io.File
 /**
  * Conversa entre o serviço de acessibilidade e o "teclado" do On Groups (OnGroupsKeyboard).
  * O serviço deixa aqui o pedido da foto ([pending]) e troca para o teclado; o teclado, ao chegar no campo de mensagem do
- * WhatsApp, entrega a foto e deixa o resultado em [result]. Tudo só enquanto o app está vivo (nada vai para o disco).
+ * WhatsApp, entrega a foto e deixa o resultado em [result]. Do mesmo jeito o serviço pede um TEXTO ([pendingText]: o "@" da
+ * marcação @todos e o resto da mensagem depois dela), que o teclado escreve como teclas e responde em [textResult].
+ * Tudo só enquanto o app está vivo (nada vai para o disco).
  */
 object KeyboardBridge {
     /** Pedido do serviço: colocar a foto [file] no campo de mensagem do WhatsApp [pkg]. */
@@ -20,6 +22,18 @@ object KeyboardBridge {
 
     @Volatile var pending: Request? = null
     @Volatile var result: Result? = null
+
+    /** Pedido do serviço: escrever [text] no campo de mensagem do WhatsApp [pkg], como um teclado escreveria. */
+    class TextRequest(val pkg: String, val text: String, val at: Long)
+
+    @Volatile var pendingText: TextRequest? = null
+    @Volatile var textResult: Result? = null
+
+    /** Até quando o serviço está escrevendo pelo teclado do On Groups (enquanto isso o teclado não volta sozinho ao do usuário). */
+    @Volatile var holdUntil: Long = 0L
+
+    /** O serviço está usando o teclado agora (foto ou texto pedidos, ou escrevendo a mensagem depois da marcação). */
+    fun emUso(): Boolean = pending != null || pendingText != null || System.currentTimeMillis() < holdUntil
 
     /** Identificador do teclado do On Groups no Android ("com.groupjoiner/.OnGroupsKeyboard"). */
     fun imeId(ctx: Context): String = ComponentName(ctx.applicationContext, OnGroupsKeyboard::class.java).flattenToShortString()

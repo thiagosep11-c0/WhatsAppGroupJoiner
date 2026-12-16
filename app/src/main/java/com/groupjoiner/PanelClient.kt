@@ -362,7 +362,7 @@ object PanelClient {
                         .put("corte", ListaData.corte(lo))       // essa data (aaaammdd), fixada no começo da rodada
                         .put("sent", feitos.count { it == "message_sent" || it == "t_send" })
                         .put("asked", feitos.count { it == "asked" || it == "t_ask" })
-                        .put("left", feitos.count { it == "left_group" || it == "t_leave" })
+                        .put("left", feitos.count { it == "left_group" || it == "t_leave" || it == "deleted_group" || it == "t_delete" })
                         .put("leftC", feitos.count { it == "left_community" || it == "t_leavec" })
                         .put("skipped", feitos.count { it == "skip_person" || it == "skip_other" || it == "admin_only" })
                         .put("fail", feitos.count { it == "error" || it == "error_env" || it == "invalid" })

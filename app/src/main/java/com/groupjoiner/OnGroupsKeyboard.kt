@@ -22,9 +22,11 @@ import java.io.File
 
 /**
  * "Teclado" do On Groups. Não tem teclas e não lê nem guarda nada do que é digitado.
- * Serve só para uma coisa: quando o serviço de acessibilidade pede (KeyboardBridge.pending), coloca a FOTO da vez na caixa
- * de mensagem do grupo aberto no WhatsApp, do mesmo jeito que um teclado coloca um GIF ou uma figurinha. Logo depois o
- * serviço volta para o teclado normal do usuário. Se alguém escolher este teclado sem pedido nenhum, ele volta sozinho.
+ * Serve para duas coisas, sempre a pedido do serviço de acessibilidade: coloca a FOTO da vez na caixa de mensagem do grupo
+ * aberto no WhatsApp (KeyboardBridge.pending), do mesmo jeito que um teclado coloca um GIF ou uma figurinha; e escreve um
+ * TEXTO como teclas (KeyboardBridge.pendingText): o "@" da marcação @todos, que só abre a lista de marcação do WhatsApp quando
+ * chega como tecla, e o resto da mensagem depois da marcação. Logo depois o serviço volta para o teclado normal do usuário.
+ * Se alguém escolher este teclado sem pedido nenhum, ele volta sozinho.
  */
 class OnGroupsKeyboard : InputMethodService() {
 
@@ -52,7 +54,7 @@ class OnGroupsKeyboard : InputMethodService() {
         box.setPadding(32, 20, 32, 20)
         box.setBackgroundColor(Color.parseColor("#ECEFF1"))
         val t = TextView(this)
-        t.text = "On Groups: colocando a foto no grupo…"
+        t.text = "On Groups: escrevendo no grupo…"
         t.setTextColor(Color.parseColor("#37474F"))
         t.textSize = 14f
         box.addView(t)
@@ -72,18 +74,19 @@ class OnGroupsKeyboard : InputMethodService() {
         super.onStartInputView(info, restarting)
         tryCommitPending()
         // escolhido sem pedido do app (ou o pedido já foi entregue): volta para o teclado normal daqui a pouco,
-        // só se este ainda for o teclado em uso (o serviço normalmente já voltou antes)
-        if (KeyboardBridge.pending == null) {
+        // só se este ainda for o teclado em uso e o serviço não estiver escrevendo por ele (o serviço normalmente já voltou antes)
+        if (!KeyboardBridge.emUso()) {
             handler.postDelayed({
-                if (KeyboardBridge.pending == null && KeyboardBridge.currentIme(this) == KeyboardBridge.imeId(this)) {
+                if (!KeyboardBridge.emUso() && KeyboardBridge.currentIme(this) == KeyboardBridge.imeId(this)) {
                     try { if (Build.VERSION.SDK_INT >= 28) switchToPreviousInputMethod() } catch (e: Exception) { }
                 }
             }, 2_500L)
         }
     }
 
-    /** Se o serviço pediu uma foto para o campo em que este teclado está agora, entrega (uma vez só). */
+    /** Se o serviço pediu um texto ou uma foto para o campo em que este teclado está agora, entrega (uma vez só). */
     fun tryCommitPending() {
+        commitPendingText()
         val req = KeyboardBridge.pending ?: return
         val info = currentInputEditorInfo ?: return
         val ic = currentInputConnection ?: return
@@ -115,6 +118,19 @@ class OnGroupsKeyboard : InputMethodService() {
         } catch (e: Exception) {
             KeyboardBridge.result = KeyboardBridge.Result(false, mime, lista, "erro: " + (e.message ?: "?"), System.currentTimeMillis())
         }
+    }
+
+    /** Texto pedido pelo serviço: escreve no campo como teclas (no lugar do cursor), só no WhatsApp da rodada. */
+    private fun commitPendingText() {
+        val req = KeyboardBridge.pendingText ?: return
+        val info = currentInputEditorInfo ?: return
+        val ic = currentInputConnection ?: return
+        if (info.packageName != req.pkg) return
+        KeyboardBridge.pendingText = null
+        val ok = try { ic.commitText(req.text, 1) } catch (e: Exception) { false }
+        KeyboardBridge.textResult = KeyboardBridge.Result(
+            ok, "", "", if (ok) "texto escrito pelo teclado" else "o WhatsApp recusou o texto", System.currentTimeMillis()
+        )
     }
 
     // Formato que o campo aceita: JPEG (o da foto) se der; senão PNG (convertido na hora). GIF/figurinha não servem.

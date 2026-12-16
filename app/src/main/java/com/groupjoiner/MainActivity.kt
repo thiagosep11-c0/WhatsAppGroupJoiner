@@ -1023,13 +1023,18 @@ class MainActivity : AppCompatActivity() {
         openNextLink()
     }
 
-    /** Rodada pela lista: abre o WhatsApp e pede ao serviço a próxima conversa (a última da lista que ainda não foi vista). */
+    /**
+     * Rodada pela lista: pede ao serviço a próxima conversa (a última da lista que ainda não foi vista). O WhatsApp só é aberto
+     * se não estiver na frente (1ª conversa, ou depois de algo que trouxe o app para a frente); nas outras a rodada segue dentro
+     * dele, na lista de conversas que ficou na tela.
+     */
     private fun openNextFromList() {
         val o = RunRuntime.lista ?: return
         val svc = GroupJoinerService.serviceInstance ?: return
         if (o.test && currentIndex >= LISTA_TESTE_MAX) {
             RunLog.add(this, "🧪 Teste: parei depois de $LISTA_TESTE_MAX conversas (de verdade ele segue até as conversas de ${ListaData.texto(ListaData.corte(o))})")
             finishOrChain()
+            trazerSeParou()
             return
         }
         applyServiceMode()
@@ -1038,16 +1043,35 @@ class MainActivity : AppCompatActivity() {
         persistRun("WAIT", 300_000L)   // descer uma lista grande leva tempo: o vigia espera até 5 min
         runOnUiThread { tvCountdown.text = "📜 Procurando a próxima conversa..." }
         refreshWakeLock()
-        try {
-            val i = packageManager.getLaunchIntentForPackage(selectedPackage)
-                ?: Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(selectedPackage)
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(i)
-        } catch (e: Exception) {
-            RunLog.add(this, "⚠ Não consegui abrir o ${appName(selectedPackage)}: ${e.message}")
+        val naFrente = svc.waNaFrente(selectedPackage)
+        if (!naFrente) {
+            try {
+                val i = packageManager.getLaunchIntentForPackage(selectedPackage)
+                    ?: Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(selectedPackage)
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(i)
+            } catch (e: Exception) {
+                RunLog.add(this, "⚠ Não consegui abrir o ${appName(selectedPackage)}: ${e.message}")
+            }
         }
         listSeq = System.currentTimeMillis()
-        svc.listNext(selectedPackage, linkList.take(currentIndex).toSet(), listSeq)
+        svc.listNext(selectedPackage, linkList.take(currentIndex).toSet(), listSeq, naFrente)
+    }
+
+    /**
+     * Rodada pela lista: resultado de uma conversa com o WhatsApp ainda na frente (o serviço já voltou para a lista de conversas).
+     * Registra como sempre e segue dali sem trazer esta tela para a frente; ela só volta se a rodada parar (pausa, fim).
+     */
+    fun onListChatDone(status: String, seq: Long) {
+        onGroupProcessed(status, seq)
+        trazerSeParou()
+    }
+
+    /** A rodada pela lista parou (pausa, fim) com o WhatsApp na frente: traz esta tela de volta para mostrar o resultado. */
+    private fun trazerSeParou() {
+        if (isForeground) return
+        if (runActive && isRunning && !isPaused) return   // a rodada segue: o WhatsApp continua na frente
+        GroupJoinerService.serviceInstance?.showApp()
     }
 
     /**
@@ -1055,7 +1079,10 @@ class MainActivity : AppCompatActivity() {
      * mais (pausada ou finalizada enquanto a lista era lida): aí o serviço não toca em nada.
      */
     fun onListPicked(seq: Long, key: String, nome: String): Boolean {
-        if (seq != listSeq || !runActive || !isRunning || isPaused || RunRuntime.lista == null) return false
+        if (seq != listSeq || !runActive || !isRunning || isPaused || RunRuntime.lista == null) {
+            if (seq == listSeq) trazerSeParou()   // pausou enquanto a lista era lida: o WhatsApp está na frente
+            return false
+        }
         listSeq = 0L
         val atual = linkList.getOrNull(currentIndex)
         if (atual != null && atual != key) {
@@ -1148,10 +1175,12 @@ class MainActivity : AppCompatActivity() {
             partes.add("enviaria em " + q(c("t_send"), "grupo", "grupos"))
             partes.add("perguntaria a " + q(c("t_ask"), "pessoa", "pessoas"))
             partes.add("sairia de " + q(c("t_leave"), "grupo", "grupos") + " e " + q(c("t_leavec"), "comunidade", "comunidades"))
+            if (c("t_delete") > 0) partes.add("excluiria " + q(c("t_delete"), "grupo de que já saiu", "grupos de que já saiu"))
         } else {
             partes.add("💬 " + q(c("message_sent"), "grupo", "grupos"))
             partes.add("🙋 " + q(c("asked"), "pessoa", "pessoas"))
             partes.add("🚪 saiu de " + q(c("left_group"), "grupo", "grupos") + " e " + q(c("left_community"), "comunidade", "comunidades"))
+            if (c("deleted_group") > 0) partes.add("🗑️ excluiu " + q(c("deleted_group"), "grupo de que já tinha saído", "grupos de que já tinha saído"))
         }
         partes.add("⏭ " + q(c("skip_person", "skip_other", "admin_only"), "pulada", "puladas"))
         partes.add("❌ " + q(c("error", "error_env", "invalid"), "falha", "falhas"))
@@ -1748,7 +1777,10 @@ class MainActivity : AppCompatActivity() {
     private fun onListItemProcessed(status: String, key: String) {
         updateLinkStatus(currentIndex, status)
         addToHistory(key, status)
-        if (status in setOf("message_sent", "asked", "left_group", "left_community", "admin_only", "t_send", "t_ask", "t_leave", "t_leavec")) {
+        if (status in setOf(
+            "message_sent", "asked", "left_group", "left_community", "deleted_group", "admin_only", "t_send", "t_ask", "t_leave",
+            "t_leavec", "t_delete"
+        )) {
             WaHealth.set(this, selectedPackage, WaHealth.OK)
         }
         if (status == "message_sent") MessageVariants.commitSent(this, runMessage)
@@ -1769,7 +1801,7 @@ class MainActivity : AppCompatActivity() {
         // depois de enviar, a pausa de sempre entre grupos (Config); sair, testar ou pular não precisa esperar
         when (status) {
             "message_sent", "asked" -> scheduleNext()
-            "left_group", "left_community" -> scheduleNext(pausaMs = 3_000L)
+            "left_group", "left_community", "deleted_group" -> scheduleNext(pausaMs = 3_000L)
             else -> scheduleNext(pausaMs = 2_000L)
         }
     }
@@ -1965,6 +1997,9 @@ class MainActivity : AppCompatActivity() {
         persistRun(stage, 24L * 3_600_000L)
         RunLog.add(this, "⏸ $reason")
         showPausedUi("⏸ Pausado")
+        // rodada pela lista com o WhatsApp na frente: entre uma conversa e outra, esta tela volta já; no meio de uma conversa,
+        // ela termina primeiro e a tela volta quando o resultado chegar (onListChatDone)
+        if (RunRuntime.lista != null && GroupJoinerService.serviceInstance?.ocupado() == false) trazerSeParou()
     }
 
     /** Pausa automática (ex.: serviço de acessibilidade desligado, 3 falhas seguidas). O vigia avisa e, se possível, retoma sozinho. */
@@ -2554,8 +2589,8 @@ class MainActivity : AppCompatActivity() {
             }
             tvKbdInfo.text = when {
                 !suportado -> ""
-                teclado -> "⌨ Teclado do On Groups: ativado ✅. O app troca para ele só na hora de pôr a foto no grupo e volta sozinho para o seu teclado."
-                else -> "⌨ Para mandar a foto, ative uma vez o teclado do On Groups (botão abaixo). Ele não tem teclas e não lê nada do que você digita: só coloca a foto na caixa de mensagem do grupo aberto."
+                teclado -> "⌨ Teclado do On Groups: ativado ✅. O app troca para ele só na hora de pôr a foto no grupo (ou de escrever o @ do @todos, se colar não abrir a lista de marcação) e volta sozinho para o seu teclado."
+                else -> "⌨ Para mandar a foto, ative uma vez o teclado do On Groups (botão abaixo). Ele não tem teclas e não lê nada do que você digita: só coloca a foto na caixa de mensagem do grupo aberto (e ajuda no @todos)."
             }
             btnKbdEnable.visibility = if (suportado && !teclado) View.VISIBLE else View.GONE
             // miniaturas (decodificadas fora da tela principal)
