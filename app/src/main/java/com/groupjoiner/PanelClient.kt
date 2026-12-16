@@ -363,7 +363,11 @@ object PanelClient {
                         .put("sent", feitos.count { it == "message_sent" || it == "t_send" })
                         .put("asked", feitos.count { it == "asked" || it == "t_ask" })
                         .put("left", feitos.count { it == "left_group" || it == "t_leave" || it == "deleted_group" || it == "t_delete" })
-                        .put("leftC", feitos.count { it == "left_community" || it == "t_leavec" })
+                        // comunidades: saiu ou (sem dar para sair) arquivou; "arch" = arquivadas SEM sair; "archL" = saiu, mas a
+                        // linha continuou na lista e foi arquivada (as duas ficam em Arquivadas para o dono apagar; o painel soma)
+                        .put("leftC", feitos.count { it == "left_community" || it == "left_archived" || it == "t_leavec" || it == "archived_community" || it == "t_archive" })
+                        .put("arch", feitos.count { it == "archived_community" || it == "t_archive" })
+                        .put("archL", feitos.count { it == "left_archived" })
                         .put("skipped", feitos.count { it == "skip_person" || it == "skip_other" || it == "admin_only" })
                         .put("fail", feitos.count { it == "error" || it == "error_env" || it == "invalid" })
                 )

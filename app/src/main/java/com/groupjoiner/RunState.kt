@@ -106,6 +106,9 @@ object RunRuntime {
     @Volatile var scanning: Boolean = false    // escaneamento das conversas em andamento
     @Volatile var groupSeq: Long = 0L
     @Volatile var groupDone: Boolean = true
+    // a falha desta conversa foi numa comunidade RECONHECIDA (não deu para sair nem arquivar): não conta para a pausa das
+    // 5 conversas seguidas que não reconheci (o Registro diz o motivo)
+    @Volatile var listComFalha: Boolean = false
 
     /** De quantos em quantos grupos seguidos sem resposta o app pergunta (painel ligado) ou pausa (sem painel). */
     const val NORESP_LIMIT = 20

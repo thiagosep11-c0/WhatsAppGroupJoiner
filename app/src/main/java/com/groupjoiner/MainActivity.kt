@@ -1176,11 +1176,13 @@ class MainActivity : AppCompatActivity() {
             partes.add("perguntaria a " + q(c("t_ask"), "pessoa", "pessoas"))
             partes.add("sairia de " + q(c("t_leave"), "grupo", "grupos") + " e " + q(c("t_leavec"), "comunidade", "comunidades"))
             if (c("t_delete") > 0) partes.add("excluiria " + q(c("t_delete"), "grupo de que já saiu", "grupos de que já saiu"))
+            if (c("t_archive") > 0) partes.add("arquivaria " + q(c("t_archive"), "comunidade", "comunidades"))
         } else {
             partes.add("💬 " + q(c("message_sent"), "grupo", "grupos"))
             partes.add("🙋 " + q(c("asked"), "pessoa", "pessoas"))
-            partes.add("🚪 saiu de " + q(c("left_group"), "grupo", "grupos") + " e " + q(c("left_community"), "comunidade", "comunidades"))
+            partes.add("🚪 saiu de " + q(c("left_group"), "grupo", "grupos") + " e " + q(c("left_community", "left_archived"), "comunidade", "comunidades"))
             if (c("deleted_group") > 0) partes.add("🗑️ excluiu " + q(c("deleted_group"), "grupo de que já tinha saído", "grupos de que já tinha saído"))
+            if (c("archived_community", "left_archived") > 0) partes.add("📦 arquivou " + q(c("archived_community", "left_archived"), "comunidade", "comunidades"))
         }
         partes.add("⏭ " + q(c("skip_person", "skip_other", "admin_only"), "pulada", "puladas"))
         partes.add("❌ " + q(c("error", "error_env", "invalid"), "falha", "falhas"))
@@ -1778,8 +1780,8 @@ class MainActivity : AppCompatActivity() {
         updateLinkStatus(currentIndex, status)
         addToHistory(key, status)
         if (status in setOf(
-            "message_sent", "asked", "left_group", "left_community", "deleted_group", "admin_only", "t_send", "t_ask", "t_leave",
-            "t_leavec", "t_delete"
+            "message_sent", "asked", "left_group", "left_community", "deleted_group", "archived_community", "left_archived", "admin_only", "t_send",
+            "t_ask", "t_leave", "t_leavec", "t_delete", "t_archive"
         )) {
             WaHealth.set(this, selectedPackage, WaHealth.OK)
         }
@@ -1790,8 +1792,11 @@ class MainActivity : AppCompatActivity() {
             "${StatusInfo.icon(status)} ${Phase.label(phase)} ${currentIndex + 1}: ${key.take(60)} → ${StatusInfo.text(status)}" +
                 (if (marcacao.isNotEmpty()) " · $marcacao" else "")
         )
-        // tela da conversa não reconhecida várias vezes seguidas: algo mudou no WhatsApp; pausa em vez de passar por todas
-        listErrors = if (status == "error") listErrors + 1 else 0
+        // tela da conversa não reconhecida várias vezes seguidas: algo mudou no WhatsApp; pausa em vez de passar por todas.
+        // Comunidade reconhecida de que não deu para sair nem arquivar não conta (o Registro diz o motivo)
+        val comFalha = RunRuntime.listComFalha
+        RunRuntime.listComFalha = false
+        listErrors = if (status == "error" && !comFalha) listErrors + 1 else 0
         if (listErrors >= 5) {
             listErrors = 0
             currentIndex++
@@ -1801,7 +1806,7 @@ class MainActivity : AppCompatActivity() {
         // depois de enviar, a pausa de sempre entre grupos (Config); sair, testar ou pular não precisa esperar
         when (status) {
             "message_sent", "asked" -> scheduleNext()
-            "left_group", "left_community", "deleted_group" -> scheduleNext(pausaMs = 3_000L)
+            "left_group", "left_community", "deleted_group", "archived_community", "left_archived" -> scheduleNext(pausaMs = 3_000L)
             else -> scheduleNext(pausaMs = 2_000L)
         }
     }

@@ -166,7 +166,7 @@ class GroupJoinerService : AccessibilityService() {
             }
 
             val status = when {
-                listOpts != null && isSendingMessage -> listAct(root)   // rodada pela lista: decide o que fazer nesta conversa
+                listOpts != null && isSendingMessage -> listAct(root, attempt)   // rodada pela lista: decide o que fazer nesta conversa
                 isSendingMessage  -> trySendMessage(root)
                 isCheckingApproval -> tryCheckApproval(root)
                 else              -> tryJoinGroup(root)
@@ -254,7 +254,8 @@ class GroupJoinerService : AccessibilityService() {
     private fun finishExit(status: String, left: Boolean) {
         RunRuntime.leftChatOk = left
         if (!left) RunLog.add(applicationContext, "⚠ Não consegui sair da conversa do WhatsApp (5 toques em Voltar). Volto ao app mesmo assim")
-        returnToApp(status)
+        // "arch" (comunidade para arquivar) só se resolve na lista de conversas: sem chegar nela, não arquivou = falha
+        returnToApp(comFalhaStatus(status))
     }
 
     private fun returnToApp(status: String) {
@@ -302,7 +303,9 @@ class GroupJoinerService : AccessibilityService() {
             safeRecycle(input)
             if (!composer && !listSelectionMode(root) && !estaNaConversa(root)) {
                 val chats = listFindChats(root)
-                naLista = chats != null && chats.rows.isNotEmpty()
+                // a tela da comunidade também tem uma lista (os grupos dela), com a seta de voltar no alto: ali ainda não é a
+                // lista de conversas (ela não tem a seta)
+                naLista = chats != null && chats.rows.isNotEmpty() && !comTemVoltar(root) && comTipoTela(root) != COM_TELA
                 safeRecycle(chats?.node)
             }
         } catch (e: Exception) { }
@@ -321,9 +324,17 @@ class GroupJoinerService : AccessibilityService() {
     /** Chegou na lista de conversas: entrega o resultado direto à tela do app, sem trazer o app para a frente. */
     private fun listReport(status: String) {
         if (hasReturned) return
+        // comunidade: se ela continuou na lista (erro do WhatsApp) ou se não deu para sair, arquiva antes de entregar o resultado
+        if (listArquivar && listOpts?.test != true && status in setOf("left_community", "arch", "skip_other", "admin_only")) {
+            listArquivar = false
+            comArquivarStart(status)
+            return
+        }
+        listArquivar = false
+        val st = comFalhaStatus(status)
         RunRuntime.leftChatOk = true   // a lista de conversas está na tela: nenhuma conversa ficou aberta
         if (MainActivity.instance == null) {
-            returnToApp(status)   // a tela do app foi fechada pelo sistema: volta ao app como antes (o resultado vai junto)
+            returnToApp(st)   // a tela do app foi fechada pelo sistema: volta ao app como antes (o resultado vai junto)
             return
         }
         hasReturned = true
@@ -333,7 +344,7 @@ class GroupJoinerService : AccessibilityService() {
         handler.postDelayed({
             hasReturned = false
             val act = MainActivity.instance
-            if (act != null) act.onListChatDone(status, seq) else returnToApp(status)
+            if (act != null) act.onListChatDone(st, seq) else returnToApp(st)
         }, 300L)
     }
 
@@ -2591,6 +2602,11 @@ class GroupJoinerService : AccessibilityService() {
     private var listTopNoted = false        // já avisei nesta rodada que a lista tinha voltado para o começo
     private var listSoApagar = false        // grupo de que já tinha saído: só exclui (o resultado é "Excluiu o grupo")
     private val listDeleteBounds = Rect()   // onde estava o botão de excluir da conversa (a confirmação é OUTRO botão)
+    private var listTopo = ""               // o nome que estava no topo da conversa aberta (para o Registro)
+    private var listAvisos = false          // a conversa tocada é a "Avisos" de uma comunidade (o topo mostra o nome da COMUNIDADE)
+    private var listAvisosDito = false      // já escrevi no Registro de que comunidade são estes Avisos
+    private var listArquivar = false        // conversa de comunidade: arquiva se ela continuar na lista (ou se não deu para sair)
+    private var listTocadaTop = -1          // onde (altura na tela) estava a linha tocada na lista (para arquivar a linha certa)
 
     // A lista NÃO SOBE (o WhatsApp recusou rolar para cima; MOTO EDGE em 16/12: a rodada acabou com "cheguei no topo" ainda nas
     // conversas de 04/11). Daí em diante a próxima conversa sai da tela onde a anterior foi achada e, quando ali não sobra
@@ -2657,6 +2673,10 @@ class GroupJoinerService : AccessibilityService() {
         listSub = ""
         listKind = ""
         listSoApagar = false
+        listTopo = ""
+        listAvisos = false
+        listAvisosDito = false
+        listArquivar = false
         listScrolls = 0
         listStill = 0
         listBottomKey = ""
@@ -3115,6 +3135,13 @@ class GroupJoinerService : AccessibilityService() {
             listSub = ""
             listKind = ""
             listSoApagar = false
+            listTopo = ""
+            listAvisos = comEhAvisos(r.name)
+            listAvisosDito = false
+            listArquivar = false
+            listTocadaTop = r.top
+            comOks = 0
+            RunRuntime.listComFalha = false
             setWaiting(true)
             scheduleCheck(2_500L, 1)   // a conversa abre rápido a partir da lista: olha a tela antes (ainda carregando = olha de novo)
             setStep("abrindo a conversa")
@@ -3277,7 +3304,8 @@ class GroupJoinerService : AccessibilityService() {
     /** Conversas que a rodada nunca mexe: Meta AI, o WhatsApp oficial e a conversa com você mesmo. */
     private fun listIgnoredName(nome: String): Boolean {
         val n = norm(nome).trim()
-        return n == "meta ai" || n == "whatsapp" || n.endsWith("(voce)") || n.endsWith("(you)")
+        // "Arquivadas": a linha que leva às conversas arquivadas (aparece depois que a rodada arquiva uma comunidade)
+        return n == "meta ai" || n == "whatsapp" || n.endsWith("(voce)") || n.endsWith("(you)") || n == "arquivadas" || n == "archived"
     }
 
     /**
@@ -3515,6 +3543,10 @@ class GroupJoinerService : AccessibilityService() {
     /** A conversa aberta é a que foi tocada na lista? true/false; null = a tela não é uma conversa. */
     private fun listCheckChat(root: AccessibilityNodeInfo): Boolean? {
         val nome = listHeader(root)
+        listTopo = nome ?: ""
+        // "Avisos" de comunidade: a conversa abre com o nome da COMUNIDADE no topo, nunca "Avisos" (MOTO EDGE 16/12: cada uma
+        // perdia 3 tentativas com "abriu outra conversa"). Aqui o app nunca escreve: só sai da comunidade (ou pula)
+        if (listAvisos) return if (nome != null || estaNaConversa(root)) true else null
         if (nome != null) return listSameName(nome, listCurName)
         if (!estaNaConversa(root)) return null
         // sem o id do nome no topo: procura o nome esperado no alto da tela
@@ -3540,7 +3572,13 @@ class GroupJoinerService : AccessibilityService() {
 
     private val frasesSoAdmin = listOf(
         "so administradores", "only admins", "apenas administradores", "admins can send", "somente administradores", "admin only",
-        "so adm", "only administrators", "somente admins", "apenas admins"
+        "so adm", "only administrators", "somente admins", "apenas admins", "admins da comunidade", "administradores da comunidade",
+        "community admins"
+    )
+    // comunidade desativada: embaixo da conversa (e na tela da comunidade) aparece "Esta comunidade foi desativada"
+    private val frasesDesativada = listOf(
+        "comunidade foi desativada", "comunidade desativada", "community has been deactivated", "community was deactivated",
+        "community deactivated"
     )
     private val frasesForaDoGrupo = listOf(
         "nao e mais participante", "nao e mais um participante", "nao e mais membro", "nao e mais um membro", "nao faz mais parte",
@@ -3551,13 +3589,16 @@ class GroupJoinerService : AccessibilityService() {
     private val txtExcluirNaConversa = setOf("excluir grupo", "apagar grupo", "delete group", "excluir", "apagar", "delete")
 
     /** O que aparece embaixo da conversa, fora das mensagens: avisos de "não dá para escrever", o botão de excluir e os textos. */
-    private class Rodape(val fora: Boolean, val admin: Boolean, val excluir: AccessibilityNodeInfo?, val textos: List<String>)
+    private class Rodape(
+        val fora: Boolean, val admin: Boolean, val excluir: AccessibilityNodeInfo?, val textos: List<String>, val desativada: Boolean
+    )
 
     private fun listBottom(root: AccessibilityNodeInfo): Rodape {
         val altura = resources.displayMetrics.heightPixels
         val b = Rect()
         var fora = false
         var admin = false
+        var desativada = false
         var excluir: AccessibilityNodeInfo? = null
         val textos = mutableListOf<String>()
         val q = ArrayDeque<AccessibilityNodeInfo>()
@@ -3577,6 +3618,7 @@ class GroupJoinerService : AccessibilityService() {
                         val t = norm("$tx $dx").replace('’', '\'')
                         if (frasesForaDoGrupo.any { t.contains(it) }) fora = true
                         if (frasesSoAdmin.any { t.contains(it) }) admin = true
+                        if (frasesDesativada.any { t.contains(it) }) desativada = true
                         if (excluir == null && (norm(tx) in txtExcluirNaConversa || norm(dx) in txtExcluirNaConversa)) excluir = node
                         // textos para o Registro (o campo de digitar fica de fora: pode ter um rascunho)
                         val mostra = tx.ifEmpty { dx }
@@ -3586,15 +3628,23 @@ class GroupJoinerService : AccessibilityService() {
                 for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
             }
         } catch (e: Exception) { }
-        return Rodape(fora, admin, excluir, textos)
+        return Rodape(fora, admin, excluir, textos, desativada)
     }
 
-    /** Dá para escrever nesta conversa? "admin" = só admin envia; "fora" = não é mais participante; "" = dá (ou ainda não sei). */
+    /**
+     * Dá para escrever nesta conversa? "admin" = só admin envia; "fora" = não é mais participante; "desativada" = comunidade
+     * desativada (não dá para escrever nem sair); "" = dá (ou ainda não sei).
+     */
     private fun listCantWrite(root: AccessibilityNodeInfo): String {
         val r = listBottom(root)
         safeRecycle(r.excluir)
         // botão de excluir embaixo e nenhum campo de digitar: grupo de que já saiu (o WhatsApp só deixa excluir depois de sair)
         if (r.fora || (r.excluir != null && findChatInput(root) == null)) return "fora"
+        if (r.desativada) {
+            val campo = findChatInput(root)
+            if (campo == null) return "desativada"
+            safeRecycle(campo)
+        }
         if (r.admin) return "admin"
         val desligado = findDisabledInput(root)
         if (desligado != null) {
@@ -3612,10 +3662,12 @@ class GroupJoinerService : AccessibilityService() {
             val r = listBottom(root)
             safeRecycle(r.excluir)
             val baixo = if (r.textos.isEmpty()) "nenhum texto" else r.textos.joinToString(" | ") { "\"${it.take(40)}\"" }
+            // só um botão embaixo (ex.: "OK" de uma janelinha): o texto da janelinha fica mais acima, vai junto
+            val tela = if (r.textos.size <= 1) " · na tela: " + listScreenTexts() else ""
             RunLog.add(
                 applicationContext,
-                "🔎 Não reconheci a conversa (" + (if (topo == null) "sem o nome no topo" else "sem campo de digitar") + "). Embaixo: " +
-                    baixo.take(150)
+                ("🔎 Não reconheci a conversa (" + (if (topo == null) "sem o nome no topo" else "sem campo de digitar") + "). Embaixo: " +
+                    baixo.take(150) + tela).take(220)
             )
         } catch (e: Exception) { }
         safeRecycle(root)
@@ -3668,18 +3720,39 @@ class GroupJoinerService : AccessibilityService() {
         else -> "não reconheci o tipo"
     }
 
-    /** Rodada pela lista: o que fazer na conversa que acabou de abrir. */
-    private fun listAct(root: AccessibilityNodeInfo): String {
-        val certo = listCheckChat(root) ?: return "not_found"
+    /** Rodada pela lista: o que fazer na conversa que acabou de abrir ([attempt] = quantas vezes a tela já foi olhada). */
+    private fun listAct(root: AccessibilityNodeInfo, attempt: Int = 1): String {
+        val certo = listCheckChat(root)
+        if (certo == null) {
+            // não é uma conversa: a linha da COMUNIDADE abre a tela da comunidade (sem o nome no id do topo). A janelinha só com
+            // OK espera a 2ª olhada (pode ser só a tela carregando)
+            val com = comTipoTela(root)
+            if (com == COM_TELA || com == COM_DESATIVADA || (com == COM_OK && attempt >= 2)) return comAgir(com)
+            return "not_found"
+        }
         if (!certo) {
-            RunLog.add(applicationContext, "⚠ Abriu outra conversa (não a \"${listCurName.take(40)}\"): volto e procuro de novo")
+            RunLog.add(
+                applicationContext,
+                ("⚠ Abriu outra conversa (não a \"${listCurName.take(40)}\"" +
+                    (if (listTopo.isNotEmpty()) "; no topo: \"${listTopo.take(40)}\"" else "") + "): volto e procuro de novo").take(220)
+            )
             return "retry_env"
+        }
+        if (listAvisos && !listAvisosDito) {
+            listAvisosDito = true
+            listKind = "community"
+            RunLog.add(applicationContext, "🔎 Avisos da comunidade" + (if (listTopo.isNotEmpty()) " \"${listTopo.take(60)}\"" else ""))
         }
         val semEnvio = listCantWrite(root)
         if (semEnvio.isNotEmpty()) {
-            // não dá para escrever: grupo só de admin, avisos de comunidade ou grupo de que já saiu
+            // não dá para escrever: grupo só de admin, avisos de comunidade, grupo de que já saiu ou comunidade desativada
             val o = listOpts ?: return "error"
-            RunLog.add(applicationContext, "🔎 Não dá para escrever aqui (" + (if (semEnvio == "fora") "não é mais participante" else "só admin envia") + ")")
+            val porque = when (semEnvio) {
+                "fora" -> "não é mais participante"
+                "desativada" -> "comunidade desativada"
+                else -> "só admin envia"
+            }
+            RunLog.add(applicationContext, "🔎 Não dá para escrever aqui ($porque)")
             if (!o.leave) return "admin_only"   // sair desligado (no teste também): só pula
             if (semEnvio == "fora") {
                 // grupo de que já saiu: o WhatsApp mostra o botão de excluir na própria conversa; é só tocar nele e confirmar
@@ -3693,10 +3766,34 @@ class GroupJoinerService : AccessibilityService() {
                     return "typing"
                 }
             }
+            if (semEnvio == "desativada") {
+                // não dá para sair de comunidade desativada: arquiva (o dono apaga depois)
+                listKind = "community"
+                if (o.test) return "t_archive"
+                listArquivar = true
+                return "arch"
+            }
+            if (listAvisos) listArquivar = true   // Avisos: se não der para sair da comunidade, arquiva
             listInfoStart(INFO_SAIR)
             return "typing"
         }
-        if (findChatInput(root) == null) return "not_found"   // a conversa ainda está carregando
+        if (findChatInput(root) == null) {
+            // Avisos sem campo de digitar e sem aviso conhecido (só os admins escrevem): sai da comunidade pela tela de dados
+            if (listAvisos && attempt >= 2) {
+                val o = listOpts ?: return "error"
+                RunLog.add(applicationContext, "🔎 Não dá para escrever nos Avisos")
+                if (!o.leave) return "admin_only"
+                listArquivar = true
+                listInfoStart(INFO_SAIR)
+                return "typing"
+            }
+            return "not_found"   // a conversa ainda está carregando
+        }
+        if (listAvisos) {
+            // dá para escrever nos Avisos: você é admin da comunidade; o app não manda nada aqui nem sai dela
+            RunLog.add(applicationContext, "⏭ Dá para escrever nestes Avisos (você deve ser admin da comunidade): pulei")
+            return "skip_other"
+        }
         if (listKind.isEmpty()) {
             val tipo = listKindBySub(listSub)
             if (tipo.isEmpty()) {
@@ -3885,7 +3982,7 @@ class GroupJoinerService : AccessibilityService() {
             else -> ""
         }
         listKind = tipo
-        RunLog.add(applicationContext, "🔎 É ${listKindText(tipo)} (pela tela de dados)")
+        RunLog.add(applicationContext, if (tipo.isEmpty()) "🔎 Não reconheci o tipo (pela tela de dados)" else "🔎 É ${listKindText(tipo)} (pela tela de dados)")
         if (objetivo == INFO_TIPO) {
             if (tipo == "" || tipo == "broadcast") {
                 safeFinish("skip_other")
@@ -3908,7 +4005,7 @@ class GroupJoinerService : AccessibilityService() {
                     else -> "t_leave"
                 }
             )
-            tipo == "community" -> listTapExit(true)
+            tipo == "community" -> comSairStart("tela de dados")
             s.sairGrupo -> listTapExit(false)
             s.apagarGrupo -> listTapDelete()   // já tinha saído: só apaga
             else -> {
@@ -4180,6 +4277,609 @@ class GroupJoinerService : AccessibilityService() {
             RunLog.add(applicationContext, "⚠ Saí do grupo, mas o Apagar grupo não se confirmou")
         }
         safeFinish(if (listSoApagar) "deleted_group" else "left_group")
+    }
+
+    // ---------------- Comunidades (rodada pela lista) ----------------
+    // A comunidade aparece na lista de conversas de dois jeitos: a LINHA DA COMUNIDADE (sem data), que abre a tela da comunidade
+    // (sem o nome no id do topo; embaixo "Adicionar grupo", ou o aviso "Uma pessoa que não está na sua lista de contatos..." com
+    // "Sair da comunidade" e "OK"), e a linha "AVISOS" (o grupo de avisos), que abre uma conversa com o nome da comunidade no
+    // topo. MOTO EDGE em 16/12: as duas davam falha e, com 5 seguidas, a rodada pausava. Como o dono sai: "Sair da comunidade"
+    // (embaixo da tela da comunidade ou nos 3 pontinhos) > "Sair e apagar para mim" > "Apagar". Se ela continuar na lista (erro
+    // do WhatsApp), ARQUIVA (ele apaga depois). Comunidade desativada (não dá para sair): arquiva também.
+
+    private val COM_NAO = 0
+    private val COM_TELA = 1         // tela da comunidade (ou o aviso com "Sair da comunidade")
+    private val COM_DESATIVADA = 2   // comunidade desativada: não dá para sair
+    private val COM_OK = 3           // só uma janelinha com OK, sem o nome no topo
+
+    private val txtAvisos = setOf("avisos", "announcements", "anuncios", "comunicados")
+    private val txtComunidadeTela = setOf(
+        "adicionar grupo", "add group", "adicionar grupos", "add groups", "adicionar grupo existente", "add existing group",
+        "dados da comunidade", "community info", "informacoes da comunidade", "configuracoes da comunidade", "community settings",
+        "convidar membros", "invite members"
+    )
+    private val txtMaisOpcoes = setOf("mais opcoes", "more options")
+    private val txtArquivar = setOf("arquivar", "archive", "arquivar conversa", "archive chat", "arquivar comunidade", "archive community")
+    private val txtOk = setOf("ok", "entendi", "got it")
+    private val btApagarCom = setOf(
+        "apagar", "excluir", "delete", "apagar comunidade", "excluir comunidade", "delete community", "apagar conversa",
+        "excluir conversa", "delete chat", "apagar grupo", "excluir grupo", "delete group"
+    )
+
+    private var comToques = 0        // botões tocados nas janelinhas depois de "Sair da comunidade"
+    private var comOks = 0           // janelinhas "OK" tocadas nesta conversa
+    private val comEvitar = Rect()   // onde estava o "Sair da comunidade" tocado (o botão de confirmar pode ter o mesmo texto)
+
+    /** A linha da lista é a "Avisos" de uma comunidade? */
+    private fun comEhAvisos(nome: String): Boolean = norm(nome).replace("…", "").trim() in txtAvisos
+
+    /**
+     * Que tela é esta (aberta pela lista e sem o nome no id do topo)? COM_TELA = tela da comunidade; COM_DESATIVADA = comunidade
+     * desativada; COM_OK = só uma janelinha com OK; COM_NAO = nada disso. A tela principal (com as abas embaixo) nunca conta.
+     */
+    private fun comTipoTela(root: AccessibilityNodeInfo): Int {
+        if (comTelaPrincipal(root)) return COM_NAO
+        val campo = findChatInput(root)
+        if (campo != null) {
+            safeRecycle(campo)
+            return COM_NAO
+        }
+        var sair = false
+        var sinal = false
+        var desativada = false
+        var ok = false
+        var textos = 0
+        // dentro de listas só contam as opções da comunidade (uma mensagem "Esta comunidade foi desativada" numa lista não conta)
+        val q = ArrayDeque<Pair<AccessibilityNodeInfo, Boolean>>()
+        q.add(Pair(root, false))
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 1500) {
+                val (node, naLista) = q.removeFirst()
+                n++
+                val cls = node.className?.toString() ?: ""
+                val lista = naLista || cls.contains("RecyclerView") || cls.contains("ListView")
+                val t = norm(node.text?.toString() ?: "").trim()
+                val d = norm(node.contentDescription?.toString() ?: "").trim()
+                if (t in txtSairComunidade || d in txtSairComunidade) sair = true
+                if (t in txtComunidadeTela) sinal = true
+                if (t.isNotEmpty() && !lista) {
+                    textos++
+                    if (frasesDesativada.any { t.contains(it) }) desativada = true
+                    if (t in txtOk && node.isVisibleToUser) ok = true
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(Pair(it, lista)) }
+            }
+        } catch (e: Exception) { }
+        return when {
+            sair -> COM_TELA
+            desativada -> COM_DESATIVADA
+            sinal -> COM_TELA
+            ok && textos <= 6 -> COM_OK
+            else -> COM_NAO
+        }
+    }
+
+    /** A tela principal do WhatsApp (as abas Conversas, Atualizações, Comunidades, Ligações à vista, fora das listas)? */
+    private fun comTelaPrincipal(root: AccessibilityNodeInfo): Boolean {
+        val abas = setOf(
+            "conversas", "chats", "atualizacoes", "updates", "status", "comunidades", "communities", "ligacoes", "chamadas", "calls"
+        )
+        val achadas = HashSet<String>()
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 800) {
+                val node = q.removeFirst()
+                n++
+                val cls = node.className?.toString() ?: ""
+                if (cls.contains("RecyclerView") || cls.contains("ListView")) continue
+                val l = listLabel(node)
+                if (l in abas) achadas.add(l)
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+        return achadas.size >= 3
+    }
+
+    /** A seta de voltar no alto da tela (fora das listas): telas de dentro (comunidade, dados, conversa) têm; a lista de conversas não. */
+    private fun comTemVoltar(root: AccessibilityNodeInfo): Boolean {
+        val setas = setOf("navegar para cima", "navigate up", "voltar", "back")
+        val altura = resources.displayMetrics.heightPixels
+        val b = Rect()
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 300) {
+                val node = q.removeFirst()
+                n++
+                val cls = node.className?.toString() ?: ""
+                if (cls.contains("RecyclerView") || cls.contains("ListView")) continue
+                if (norm(node.contentDescription?.toString() ?: "").trim() in setas && node.isVisibleToUser) {
+                    node.getBoundsInScreen(b)
+                    if (b.top < altura * 0.15) return true
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+        return false
+    }
+
+    /** Abriu uma tela de comunidade (não uma conversa): sai dela, arquiva ou toca no OK para ver o que há atrás. */
+    private fun comAgir(tipo: Int): String {
+        val o = listOpts ?: return "error"
+        listKind = "community"
+        when (tipo) {
+            COM_TELA -> RunLog.add(applicationContext, "🔎 É comunidade (abriu a tela da comunidade)")
+            COM_DESATIVADA -> RunLog.add(applicationContext, "🔎 Comunidade desativada (não dá para sair)")
+            else -> RunLog.add(applicationContext, ("🔎 Abriu só um aviso com OK (na tela: " + listScreenTexts() + ")").take(220))
+        }
+        if (!o.leave) return "skip_other"
+        if (o.test) return if (tipo == COM_TELA) "t_leavec" else "t_archive"
+        listArquivar = true
+        return when (tipo) {
+            COM_TELA -> {
+                comSairStart("tela da comunidade")
+                "typing"
+            }
+            COM_DESATIVADA -> "arch"
+            else -> if (comOks >= 1) "arch" else {   // o aviso voltou depois do OK: não insiste, arquiva
+                comOks++
+                comTocarOk()
+                "typing"
+            }
+        }
+    }
+
+    /** Toca em OK na janelinha e olha de novo o que ficou na tela. */
+    private fun comTocarOk() {
+        val root = rootInActiveWindow
+        val bt = if (root != null) comAcharTexto(listOf(root), txtOk, null) else null
+        val ok = bt != null && clickWithAncestors(bt)
+        safeRecycle(bt)
+        safeRecycle(root)
+        RunLog.add(applicationContext, if (ok) "👆 Toque (comunidade): OK" else "⚠ Não consegui tocar em OK")
+        scheduleTyping(1_500L) { comDepoisOk() }
+    }
+
+    private fun comDepoisOk() {
+        val root = rootInActiveWindow
+        if (root == null || !isTargetRoot(root)) {
+            safeRecycle(root)
+            safeFinish("arch")
+            return
+        }
+        val conversa = listCheckChat(root) != null
+        val tipo = comTipoTela(root)
+        safeRecycle(root)
+        when {
+            tipo == COM_TELA -> comSairStart("tela da comunidade, depois do OK")
+            conversa -> {
+                // atrás do aviso havia uma conversa: segue o caminho de sempre nela
+                listArquivar = false
+                scheduleCheck(300L, 2)
+            }
+            else -> safeFinish("arch")
+        }
+    }
+
+    /** Sai da comunidade a partir da tela atual: tela da comunidade (opção de baixo ou 3 pontinhos) ou tela de dados. */
+    private fun comSairStart(onde: String) {
+        // prazo para sair + confirmar + apagar (o de 20 s do setWaiting não dá); estourou = arquiva
+        timeoutRunnable?.let { handler.removeCallbacks(it) }
+        val limit = Runnable { if (isActive) safeFinish("arch") }
+        timeoutRunnable = limit
+        handler.postDelayed(limit, 90_000L)
+        listKind = "community"
+        listArquivar = true
+        comToques = 0
+        comEvitar.set(0, 0, 0, 0)
+        setStep("saindo da comunidade")
+        comAcharSair(onde, 0)
+    }
+
+    /** Procura "Sair da comunidade" na tela; se não estiver, desce a tela (até 5 vezes) e, por fim, vai pelos 3 pontinhos. */
+    private fun comAcharSair(onde: String, n: Int) {
+        val root = rootInActiveWindow
+        if (root == null || !isTargetRoot(root)) {
+            safeRecycle(root)
+            safeFinish("arch")
+            return
+        }
+        val alvo = comAcharTexto(listOf(root), txtSairComunidade, null)
+        if (alvo != null) {
+            alvo.getBoundsInScreen(comEvitar)
+            val ok = clickWithAncestors(alvo)
+            safeRecycle(alvo)
+            safeRecycle(root)
+            if (!ok) {
+                RunLog.add(applicationContext, "⚠ Não consegui tocar em Sair da comunidade ($onde)")
+                safeFinish("arch")
+                return
+            }
+            RunLog.add(applicationContext, "👆 Toque (comunidade): Sair da comunidade ($onde" + (if (n > 0) ", desci $n telas" else "") + ")")
+            scheduleTyping(1_500L) { comDialogos(0) }
+            return
+        }
+        if (n < 5 && listScrollInfo(root)) {
+            safeRecycle(root)
+            scheduleTyping(800L) { comAcharSair(onde, n + 1) }
+            return
+        }
+        // não está na tela: 3 pontinhos (no alto) > Sair da comunidade
+        val menu = comAcharTexto(listOf(root), txtMaisOpcoes, null, 0.25f)
+        val ok = menu != null && clickWithAncestors(menu)
+        safeRecycle(menu)
+        safeRecycle(root)
+        if (!ok) {
+            RunLog.add(applicationContext, "⚠ Não achei Sair da comunidade nem os 3 pontinhos ($onde)")
+            safeFinish("arch")
+            return
+        }
+        RunLog.add(applicationContext, "👆 Toque (comunidade): 3 pontinhos")
+        scheduleTyping(1_200L) { comNoMenu(0) }
+    }
+
+    /** Menu dos 3 pontinhos aberto: toca em "Sair da comunidade". */
+    private fun comNoMenu(n: Int) {
+        val alvo = comAcharTexto(comRaizes(), txtSairComunidade, null)
+        if (alvo == null) {
+            if (n < 3) {
+                scheduleTyping(700L) { comNoMenu(n + 1) }
+                return
+            }
+            RunLog.add(applicationContext, ("⚠ O menu dos 3 pontinhos não tem Sair da comunidade (na tela: " + listScreenTexts() + ")").take(220))
+            performGlobalAction(GLOBAL_ACTION_BACK)   // fecha o menu
+            scheduleTyping(800L) { safeFinish("arch") }
+            return
+        }
+        alvo.getBoundsInScreen(comEvitar)
+        val ok = clickWithAncestors(alvo)
+        safeRecycle(alvo)
+        if (!ok) {
+            RunLog.add(applicationContext, "⚠ Não consegui tocar em Sair da comunidade (menu dos 3 pontinhos)")
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            scheduleTyping(800L) { safeFinish("arch") }
+            return
+        }
+        RunLog.add(applicationContext, "👆 Toque (comunidade): Sair da comunidade (menu dos 3 pontinhos)")
+        scheduleTyping(1_500L) { comDialogos(0) }
+    }
+
+    /** Depois de "Sair da comunidade": toca nas janelinhas, uma por vez ("Sair e apagar para mim", "Apagar", "Sair", "OK"). */
+    private fun comDialogos(n: Int) {
+        val (bt, rotulo) = comEscolherBotao(comRaizes())
+        if (bt != null && comToques < 6) {
+            comToques++
+            val ok = clickWithAncestors(bt)
+            safeRecycle(bt)
+            RunLog.add(applicationContext, (if (ok) "👆 Toque (comunidade): " else "⚠ Não consegui tocar (comunidade): ") + rotulo.take(40))
+            scheduleTyping(1_500L) { comDialogos(0) }
+            return
+        }
+        if (n < 2) {   // a janelinha pode demorar a aparecer
+            scheduleTyping(900L) { comDialogos(n + 1) }
+            return
+        }
+        comConferir(0)
+    }
+
+    /** Acabaram as janelinhas: saiu se "Sair da comunidade" não está mais na tela (o WhatsApp pode demorar a fechar a tela). */
+    private fun comConferir(n: Int) {
+        val root = rootInActiveWindow
+        var ainda = false
+        if (root != null && isTargetRoot(root)) {
+            val s = comAcharTexto(listOf(root), txtSairComunidade, null)
+            ainda = s != null
+            safeRecycle(s)
+        }
+        safeRecycle(root)
+        if (comToques == 0) {
+            RunLog.add(applicationContext, ("⚠ Toquei em Sair da comunidade e nenhuma confirmação apareceu (na tela: " + listScreenTexts() + ")").take(220))
+            safeFinish("arch")
+            return
+        }
+        if (ainda) {
+            if (n < 2) {
+                scheduleTyping(1_200L) { comConferir(n + 1) }
+                return
+            }
+            RunLog.add(applicationContext, "⚠ A saída da comunidade não se confirmou (Sair da comunidade continua na tela)")
+            safeFinish("arch")
+            return
+        }
+        safeFinish("left_community")
+    }
+
+    /** As janelas do WhatsApp na tela (o menu dos 3 pontinhos e as janelinhas de confirmar ficam em janelas separadas). */
+    private fun comRaizes(): List<AccessibilityNodeInfo> {
+        val out = mutableListOf<AccessibilityNodeInfo>()
+        try { rootInActiveWindow?.let { out.add(it) } } catch (e: Exception) { }
+        try { windows?.forEach { w -> w.root?.let { out.add(it) } } } catch (e: Exception) { }
+        return out
+    }
+
+    private fun comMesmoLugar(a: Rect, b: Rect): Boolean = a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+
+    /** O primeiro pedaço VISÍVEL com um destes textos (texto ou descrição inteiros, sem acento); [ateAltura] = só no alto da tela. */
+    private fun comAcharTexto(
+        raizes: List<AccessibilityNodeInfo>, textos: Set<String>, evitar: Rect?, ateAltura: Float = 1f
+    ): AccessibilityNodeInfo? {
+        val altura = resources.displayMetrics.heightPixels
+        val b = Rect()
+        for (r in raizes) {
+            if (!isTargetRoot(r)) continue
+            val q = ArrayDeque<AccessibilityNodeInfo>()
+            q.add(r)
+            var n = 0
+            try {
+                while (q.isNotEmpty() && n < 1500) {
+                    val node = q.removeFirst()
+                    n++
+                    val t = norm(node.text?.toString() ?: "").trim()
+                    val d = norm(node.contentDescription?.toString() ?: "").trim()
+                    if ((t in textos || d in textos) && node.isVisibleToUser) {
+                        node.getBoundsInScreen(b)
+                        val mesmo = evitar != null && evitar.width() > 0 && comMesmoLugar(b, evitar)
+                        if (!mesmo && (ateAltura >= 1f || b.top < altura * ateAltura)) return node
+                    }
+                    for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+                }
+            } catch (e: Exception) { }
+        }
+        return null
+    }
+
+    /**
+     * O botão das janelinhas a tocar agora, nesta ordem: "Sair e apagar para mim" > "Apagar para mim" > "Apagar" > "Sair" > "OK"
+     * (este só depois de confirmar alguma coisa). Nunca Cancelar nem Denunciar; nunca o "Sair da comunidade" já tocado.
+     */
+    private fun comEscolherBotao(raizes: List<AccessibilityNodeInfo>): Pair<AccessibilityNodeInfo?, String> {
+        var melhor: AccessibilityNodeInfo? = null
+        var melhorP = 99
+        var melhorBotao = false
+        var melhorTop = -1
+        var rotulo = ""
+        val b = Rect()
+        val altura = resources.displayMetrics.heightPixels
+        for (r in raizes) {
+            if (!isTargetRoot(r)) continue
+            // a lista de conversas (de volta nela) nunca tem botão de janelinha: uma conversa chamada "OK" ou "Sair" não é tocada
+            if (comTelaPrincipal(r)) continue
+            // tela inteira (atrás das janelinhas): o que está dentro de listas (nomes de grupos) não conta
+            r.getBoundsInScreen(b)
+            val cheia = b.height() >= altura * 0.9
+            val q = ArrayDeque<AccessibilityNodeInfo>()
+            q.add(r)
+            var n = 0
+            try {
+                while (q.isNotEmpty() && n < 800) {
+                    val node = q.removeFirst()
+                    n++
+                    val cls = node.className?.toString() ?: ""
+                    if (cheia && (cls.contains("RecyclerView") || cls.contains("ListView"))) continue
+                    for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+                    val bruto = (node.text?.toString() ?: "").trim().ifEmpty { (node.contentDescription?.toString() ?: "").trim() }
+                    if (bruto.isEmpty() || bruto.length > 40 || !node.isVisibleToUser || !node.isEnabled) continue
+                    if (node.isCheckable && node.isChecked) continue   // caixinha já marcada
+                    var p = comPrioridade(norm(bruto).trim())
+                    if (p == 5 && comToques == 0) p = 0                  // "OK" só depois de confirmar alguma coisa
+                    if (p == 0) continue
+                    node.getBoundsInScreen(b)
+                    if (comEvitar.width() > 0 && comMesmoLugar(b, comEvitar)) continue
+                    val botao = cls.contains("Button") || (node.viewIdResourceName ?: "").startsWith("android:id/button")
+                    if (p < melhorP || (p == melhorP && botao && !melhorBotao) || (p == melhorP && botao == melhorBotao && b.top > melhorTop)) {
+                        melhor = node
+                        melhorP = p
+                        melhorBotao = botao
+                        melhorTop = b.top
+                        rotulo = bruto
+                    }
+                }
+            } catch (e: Exception) { }
+        }
+        return Pair(melhor, rotulo)
+    }
+
+    /** 1 sair e apagar · 2 apagar para mim · 3 apagar · 4 sair · 5 OK · 0 nunca tocar. */
+    private fun comPrioridade(t: String): Int {
+        if (t.contains("denunciar") || t.contains("report") || t.contains("cancelar") || t.contains("cancel")) return 0
+        return when {
+            (t.contains("sair") && (t.contains("apagar") || t.contains("excluir"))) ||
+                ((t.contains("exit") || t.contains("leave")) && t.contains("delete")) -> 1
+            t == "apagar para mim" || t == "excluir para mim" || t == "delete for me" -> 2
+            t in btApagarCom -> 3
+            t in btSair || t in txtSairComunidade -> 4
+            t in txtOk -> 5
+            else -> 0
+        }
+    }
+
+    // ---- Arquivar a comunidade (já de volta na lista de conversas) ----
+
+    private var comAntes = 0   // quantas linhas "dela" havia na tela antes de arquivar (para conferir que uma sumiu)
+
+    /**
+     * As linhas da tela que podem ser a desta conversa: a mesma chave (nome + data, como estava na lista). Depois de SAIR (a
+     * data pode mudar), também o mesmo nome inteiro, menos nos "Avisos" (o nome se repete) e nas fixadas. Nome parecido não vale:
+     * na lista do MOTO EDGE havia uma comunidade e um grupo com o mesmo nome, e duas comunidades com nomes cortados iguais.
+     */
+    private fun comCandidatas(rows: List<ListRow>?, status: String): List<ListRow> =
+        rows?.filter { r ->
+            r.key == RunRuntime.currentLink ||
+                (status == "left_community" && !listAvisos && !r.pinned && comMesmoNome(r.name, listCurName))
+        } ?: emptyList()
+
+    /** Das candidatas, a mais perto de onde estava a linha tocada; nos "Avisos" só a que ficou no mesmo lugar (sem certeza, nenhuma). */
+    private fun comLinhaAlvo(cand: List<ListRow>): ListRow? {
+        val alvo = cand.minByOrNull { Math.abs(it.top - listTocadaTop) } ?: return null
+        if (listAvisos && (listTocadaTop < 0 || Math.abs(alvo.top - listTocadaTop) > 40)) return null
+        return alvo
+    }
+
+    private fun comMesmoNome(a: String, b: String): Boolean {
+        val x = norm(a).trim()
+        return x.isNotEmpty() && x == norm(b).trim()
+    }
+
+    /** Segura a linha da comunidade na lista (seleciona) e toca em Arquivar. Fora da tela = sumiu da lista (ou mudou de lugar). */
+    private fun comArquivarStart(status: String) {
+        setStep("arquivando a comunidade")
+        val root = rootInActiveWindow
+        val chats = if (root != null && isTargetRoot(root)) listFindChats(root) else null
+        val cand = comCandidatas(chats?.rows, status)
+        comAntes = cand.size
+        val alvo = comLinhaAlvo(cand)
+        val row = if (chats != null && alvo != null) (try { chats.node.getChild(alvo.idx) } catch (e: Exception) { null }) else null
+        safeRecycle(chats?.node)
+        safeRecycle(root)
+        if (row == null) {
+            comArquivarFim(status, if (status == "left_community") null else "não achei a linha dela na lista")
+            return
+        }
+        val ok = longClickRow(row)
+        safeRecycle(row)
+        if (!ok) {
+            comArquivarFim(status, "não consegui segurar a linha dela")
+            return
+        }
+        handler.postDelayed({ comArquivarToque(status, 0) }, 1_000L)
+    }
+
+    private fun comArquivarToque(status: String, n: Int) {
+        val root = rootInActiveWindow
+        val bt = if (root != null && isTargetRoot(root)) comAcharArquivar(root) else null
+        safeRecycle(root)
+        if (bt == null) {
+            if (n < 2) {
+                handler.postDelayed({ comArquivarToque(status, n + 1) }, 700L)
+                return
+            }
+            comSairDaSelecao()
+            comArquivarFim(status, "o botão Arquivar não apareceu")
+            return
+        }
+        val ok = clickWithAncestors(bt)
+        safeRecycle(bt)
+        if (!ok) {
+            comSairDaSelecao()
+            comArquivarFim(status, "não consegui tocar em Arquivar")
+            return
+        }
+        handler.postDelayed({ comArquivarConferir(status, 0) }, 1_500L)
+    }
+
+    private fun comArquivarConferir(status: String, n: Int) {
+        val root = rootInActiveWindow
+        var ainda = true          // ainda não deu para ver que ela sumiu
+        var semLista = true       // não consegui ler a lista
+        if (root != null && isTargetRoot(root) && !listSelectionMode(root) && !comBarraSelecao(root)) {
+            val chats = listFindChats(root)
+            if (chats != null) {
+                semLista = false
+                // arquivou = uma linha "dela" a menos na tela (a lista não rola: as outras ficam onde estavam)
+                ainda = comCandidatas(chats.rows, status).size >= comAntes
+            }
+            safeRecycle(chats?.node)
+        }
+        safeRecycle(root)
+        if (ainda && n < 2) {
+            handler.postDelayed({ comArquivarConferir(status, n + 1) }, 1_000L)
+            return
+        }
+        if (ainda) {
+            comSairDaSelecao()
+            comArquivarFim(status, if (semLista) "não consegui ler a lista depois de Arquivar" else "ela continuou na lista depois de Arquivar")
+            return
+        }
+        RunLog.add(
+            applicationContext,
+            "📦 Arquivei " + (if (listAvisos) "os Avisos da comunidade" else "a comunidade") +
+                (if (status == "left_community") " (continuou na lista depois de sair)" else " (não deu para sair)") +
+                ": apague depois em Arquivadas"
+        )
+        // saiu e a linha ficou (erro do WhatsApp) = "left_archived": conta como saiu E como arquivada (para apagar em Arquivadas)
+        listReport(if (status == "left_community") "left_archived" else "archived_community")
+    }
+
+    /** Não arquivou: diz por quê (se houver) e entrega o resultado (saiu = continua "saiu"; só arquivar = falha; pulada = pulada). */
+    private fun comArquivarFim(status: String, problema: String?) {
+        if (problema != null) RunLog.add(applicationContext, "⚠ Não consegui arquivar a comunidade ($problema)")
+        listReport(comFalhaStatus(status))
+    }
+
+    /** "arch" que não se resolveu (não saiu nem arquivou) = falha, marcada como de comunidade (não conta para a pausa das 5). */
+    private fun comFalhaStatus(status: String): String {
+        if (status != "arch") return status
+        RunRuntime.listComFalha = true
+        return "error"
+    }
+
+    /** Ficou com a linha selecionada (botões de arquivar no topo): Voltar tira a seleção. */
+    private fun comSairDaSelecao() {
+        val root = rootInActiveWindow ?: return
+        val sel = isTargetRoot(root) && (listSelectionMode(root) || comBarraSelecao(root))
+        safeRecycle(root)
+        if (sel) performGlobalAction(GLOBAL_ACTION_BACK)
+    }
+
+    /** A barra de cima da linha selecionada, mesmo sem o botão Arquivar (Fixar, Silenciar...): a lista normal não tem estes. */
+    private fun comBarraSelecao(root: AccessibilityNodeInfo): Boolean {
+        val marcas = setOf(
+            "fixar", "fixar conversa", "pin", "pin chat", "desafixar", "unpin", "silenciar", "silenciar notificacoes", "mute",
+            "mute notifications"
+        )
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 300) {
+                val node = q.removeFirst()
+                n++
+                val cls = node.className?.toString() ?: ""
+                if (cls.contains("RecyclerView") || cls.contains("ListView")) continue
+                if (norm(node.contentDescription?.toString() ?: "").trim() in marcas) return true
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+        return false
+    }
+
+    /** O botão Arquivar da barra do topo (aparece com uma conversa selecionada). Nunca o Desarquivar. */
+    private fun comAcharArquivar(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 400) {
+                val node = q.removeFirst()
+                n++
+                val cls = node.className?.toString() ?: ""
+                if (cls.contains("RecyclerView") || cls.contains("ListView")) continue
+                val d = norm(node.contentDescription?.toString() ?: "").trim()
+                val t = norm(node.text?.toString() ?: "").trim()
+                if ((d in txtArquivar || t in txtArquivar) && node.isVisibleToUser) return node
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+        return null
+    }
+
+    /** Segura (toque longo) a linha da lista: nela ou num pedaço dela que aceite. */
+    private fun longClickRow(row: AccessibilityNodeInfo): Boolean {
+        return try {
+            if (row.isLongClickable && row.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) return true
+            val q = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+            for (i in 0 until row.childCount) row.getChild(i)?.let { q.add(Pair(it, 1)) }
+            while (q.isNotEmpty()) {
+                val (n, d) = q.removeFirst()
+                if (n.isLongClickable && n.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) return true
+                if (d < 3) for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(Pair(it, d + 1)) }
+            }
+            row.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+        } catch (e: Exception) { false }
     }
 
     // --- Verificação de aprovação ---
