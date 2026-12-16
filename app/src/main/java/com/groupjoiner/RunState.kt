@@ -1,5 +1,7 @@
 package com.groupjoiner
 
+import java.util.Calendar
+
 /** Fases do processo. */
 object Phase {
     const val JOIN = "JOIN"           // entrada nos grupos
@@ -49,15 +51,45 @@ fun RunSnapshot.summaryLine(): String {
 
 /**
  * Rodada PELA LISTA de conversas (painel, feat 10): o app desce a lista do WhatsApp até o fim, entra na ÚLTIMA conversa e age;
- * depois pega a nova última, e assim por diante, até chegar nas conversas de ontem. Grupo em que dá para escrever recebe a
+ * depois pega a nova última, e assim por diante, até a data de corte. Grupo em que dá para escrever recebe a
  * mensagem; grupo em que só admin envia: sai e apaga; comunidade: sai; conversa com pessoa: a pergunta (uma vez só por pessoa).
+ * Data de corte (feat 11): as conversas de N dias antes de hoje (2 a 5) e as mais antigas entram; as mais novas ficam como
+ * estão. N = 2 é o jeito de antes (para nas conversas de ontem). A data é fixada quando a rodada começa.
  */
 data class ListaOpts(
     val test: Boolean,      // só testar: entra, olha e diz o que faria, sem enviar nem sair de nada
     val leave: Boolean,     // sair (e apagar) dos grupos em que só admin envia e sair das comunidades
     val persons: Boolean,   // mandar a pergunta nas conversas com pessoas
-    val ask: String         // a pergunta para as pessoas
+    val ask: String,        // a pergunta para as pessoas
+    val dias: Int = 2,      // entram as conversas de N dias antes de hoje e as mais antigas (2 = para nas de ontem)
+    val corte: Int = 0      // essa data como aaaammdd, fixada no começo da rodada (0 = conta a partir de hoje)
 )
+
+/** Datas da rodada pela lista (aaaammdd, no relógio do celular). */
+object ListaData {
+    val NOMES = arrayOf("domingo", "segunda", "terça", "quarta", "quinta", "sexta", "sábado")
+
+    fun ymd(c: Calendar): Int = c.get(Calendar.YEAR) * 10000 + (c.get(Calendar.MONTH) + 1) * 100 + c.get(Calendar.DAY_OF_MONTH)
+
+    /** Hoje menos [dias] dias, como aaaammdd. */
+    fun hojeMenos(dias: Int): Int {
+        val c = Calendar.getInstance()
+        c.add(Calendar.DAY_OF_YEAR, -dias)
+        return ymd(c)
+    }
+
+    /** A data de corte da rodada: a fixada no começo ou, se não houver, N dias antes de hoje. */
+    fun corte(o: ListaOpts?): Int = if (o != null && o.corte > 0) o.corte else hojeMenos(o?.dias ?: 2)
+
+    /** "sábado 12/12" */
+    fun texto(ymd: Int): String {
+        if (ymd <= 0) return "?"
+        val c = Calendar.getInstance()
+        c.clear()
+        c.set(ymd / 10000, (ymd / 100) % 100 - 1, ymd % 100)
+        return NOMES[c.get(Calendar.DAY_OF_WEEK) - 1] + " " + String.format(java.util.Locale.ROOT, "%02d/%02d", ymd % 100, (ymd / 100) % 100)
+    }
+}
 
 /** Dados que valem enquanto o processo do app estiver vivo (a tela do app pode morrer, isto não). */
 object RunRuntime {

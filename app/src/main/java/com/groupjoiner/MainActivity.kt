@@ -963,7 +963,8 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Painel: rodada PELA LISTA de conversas. Sem links: o celular desce a lista do WhatsApp e trata a última conversa, depois a
-     * nova última, até chegar nas de ontem. Grupos recebem a mensagem (e a foto, se veio); pessoas, a pergunta (uma vez só).
+     * nova última, até a data de corte (N dias antes de hoje, 2 a 5). Grupos recebem a mensagem (e a foto, se veio); pessoas,
+     * a pergunta (uma vez só).
      */
     private fun remoteStartLista(payload: org.json.JSONObject, params: org.json.JSONObject): String? {
         val varias = mutableListOf<String>()
@@ -977,11 +978,15 @@ class MainActivity : AppCompatActivity() {
         val message = if (varias.size > 1) MessageVariants.join(varias) else payload.optString("message", "").trim()
         if (message.isEmpty()) return "a mensagem dos grupos veio vazia"
         val ask = payload.optString("ask", "").trim()
+        // até quando (feat 11): entram as conversas de N dias antes de hoje e as mais antigas; a data fica fixa nesta rodada
+        val dias = params.optInt("dias", 2).coerceIn(2, 5)
         val o = ListaOpts(
             test = params.optBoolean("test", true),
             leave = params.optBoolean("leave", true),
             persons = params.optBoolean("persons", false) && ask.isNotEmpty(),
-            ask = ask
+            ask = ask,
+            dias = dias,
+            corte = ListaData.hojeMenos(dias)
         )
         if (varias.size > 1) MessageVariants.resetRotation(this)
         if (params.has("rot")) PhotoStore.setMode(this, if (params.optString("rot") == "rnd") "rnd" else "seq")
@@ -995,6 +1000,7 @@ class MainActivity : AppCompatActivity() {
         RunLog.add(
             this,
             "☁ Painel: rodada pela lista de conversas no ${appName(selectedPackage)}" +
+                " · até as conversas de ${ListaData.texto(o.corte)} ($dias dias antes de hoje; as mais novas ficam como estão)" +
                 (if (o.test) " · SÓ TESTE (não envia, não sai, não apaga; para em $LISTA_TESTE_MAX conversas)" else "") +
                 " · pessoas: " + (if (o.persons) "pergunta (uma vez por pessoa)" else "puladas") +
                 " · grupos só de admin e comunidades: " + (if (o.leave) "sai" else "pula") +
@@ -1011,7 +1017,7 @@ class MainActivity : AppCompatActivity() {
         linkList = mutableListOf()
         listPickFails = 0
         listErrors = 0
-        resetListUi("📜 Pela lista de conversas" + (if (o.test) " (teste)" else ""))
+        resetListUi("📜 Pela lista até ${ListaData.texto(ListaData.corte(o))}" + (if (o.test) " (teste)" else ""))
         acquireScreenLock()
         beginRun(Phase.MESSAGES, message, o)
         openNextLink()
@@ -1022,7 +1028,7 @@ class MainActivity : AppCompatActivity() {
         val o = RunRuntime.lista ?: return
         val svc = GroupJoinerService.serviceInstance ?: return
         if (o.test && currentIndex >= LISTA_TESTE_MAX) {
-            RunLog.add(this, "🧪 Teste: parei depois de $LISTA_TESTE_MAX conversas (de verdade ele segue até chegar nas conversas de ontem)")
+            RunLog.add(this, "🧪 Teste: parei depois de $LISTA_TESTE_MAX conversas (de verdade ele segue até as conversas de ${ListaData.texto(ListaData.corte(o))})")
             finishOrChain()
             return
         }
@@ -1093,7 +1099,7 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    /** A busca na lista acabou sem conversa para tratar: "fim" (chegou em ontem/hoje), "tentar" (de novo daqui a pouco) ou "pausar". */
+    /** A busca na lista acabou sem conversa para tratar: "fim" (chegou na data de corte), "tentar" (de novo daqui a pouco) ou "pausar". */
     fun onListEnded(seq: Long, motivo: String, tipo: String) {
         if (seq != listSeq || !runActive || RunRuntime.lista == null) return
         listSeq = 0L
@@ -1422,7 +1428,7 @@ class MainActivity : AppCompatActivity() {
         processed = false
         val pelaLista = RunRuntime.lista != null && phase == Phase.MESSAGES
 
-        // pela lista não há fim da lista de links: quem diz que acabou é o serviço (chegou nas conversas de ontem)
+        // pela lista não há fim da lista de links: quem diz que acabou é o serviço (chegou nas conversas mais novas que o corte)
         if (!pelaLista && currentIndex >= linkList.size) {
             finishOrChain()
             return
@@ -2330,7 +2336,8 @@ class MainActivity : AppCompatActivity() {
         RunRuntime.currentPkg = selectedPackage
         applyServiceMode()
         tvLinkListTitle.text = when {
-            ehLista -> "📜 Pela lista de conversas" + (if (listaSalva?.test == true) " (teste)" else "") + " (${linkList.size})"
+            ehLista -> "📜 Pela lista até ${ListaData.texto(ListaData.corte(listaSalva))}" + (if (listaSalva?.test == true) " (teste)" else "") +
+                " (${linkList.size})"
             snap.phase == Phase.MESSAGES -> "💬 Enviando mensagens (${linkList.size})"
             snap.phase == Phase.APPROVAL -> "🔍 Verificando aprovacoes (${linkList.size})"
             else -> "Grupos (${linkList.size})"

@@ -40,7 +40,7 @@ object PanelClient {
     // 5 = trocar o WhatsApp no meio do envio; 4 = texto como legenda da foto; 3 = foto pelo teclado do On Groups, mensagens
     // intercaladas, estado dos WhatsApp e "Verificar WhatsApp" (2 era a foto pela galeria, que não funcionou).
     // O painel só manda o que o app avisa que sabe fazer.
-    const val FEATURE_LEVEL = 10   // 10 = rodada pela lista de conversas
+    const val FEATURE_LEVEL = 11   // 11 = rodada pela lista até N dias antes de hoje (2 a 5); 10 = rodada pela lista de conversas
     private const val MIN_GAP_MS = 6_000L     // sinais comuns: no máximo um a cada 6 s
     private const val FORCED_GAP_MS = 1_500L  // sinais importantes (fim de rodada, app aberto): no máximo um a cada 1,5 s
 
@@ -358,6 +358,8 @@ object PanelClient {
                         .put("test", lo.test)
                         .put("persons", lo.persons)
                         .put("leave", lo.leave)
+                        .put("dias", lo.dias)                    // até quando: as conversas de N dias antes de hoje e as mais antigas
+                        .put("corte", ListaData.corte(lo))       // essa data (aaaammdd), fixada no começo da rodada
                         .put("sent", feitos.count { it == "message_sent" || it == "t_send" })
                         .put("asked", feitos.count { it == "asked" || it == "t_ask" })
                         .put("left", feitos.count { it == "left_group" || it == "t_leave" })

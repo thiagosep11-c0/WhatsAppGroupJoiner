@@ -249,7 +249,8 @@ object StorageManager {
             } else {
                 p.putString(
                     KEY_LISTA,
-                    JSONObject().put("test", o.test).put("leave", o.leave).put("persons", o.persons).put("ask", o.ask).toString()
+                    JSONObject().put("test", o.test).put("leave", o.leave).put("persons", o.persons).put("ask", o.ask)
+                        .put("dias", o.dias).put("corte", o.corte).toString()
                 )
             }
             p.apply()
@@ -260,7 +261,10 @@ object StorageManager {
         val json = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LISTA, null) ?: return null
         return try {
             val o = JSONObject(json)
-            ListaOpts(o.optBoolean("test", true), o.optBoolean("leave", true), o.optBoolean("persons", false), o.optString("ask", ""))
+            ListaOpts(
+                o.optBoolean("test", true), o.optBoolean("leave", true), o.optBoolean("persons", false), o.optString("ask", ""),
+                o.optInt("dias", 2).coerceIn(2, 5), o.optInt("corte", 0)
+            )
         } catch (e: Exception) { null }
     }
 

@@ -14,6 +14,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import java.text.Normalizer
+import java.util.Calendar
 import kotlin.random.Random
 
 class GroupJoinerService : AccessibilityService() {
@@ -2261,7 +2262,8 @@ class GroupJoinerService : AccessibilityService() {
     // O app abre o WhatsApp, desce a lista de conversas até o fim e entra na ÚLTIMA conversa que ainda não viu nesta rodada.
     // Lá dentro decide: grupo em que dá para escrever -> a mensagem; grupo em que só admin escreve (ou de que já saiu) -> sai e
     // apaga; comunidade -> sai da comunidade; pessoa -> a pergunta (uma vez só por pessoa). Para quando a última conversa que
-    // falta é de ontem ou de hoje. No modo teste só entra, olha e diz o que faria (não escreve, não sai, não apaga).
+    // falta é mais nova que a data de corte (N dias antes de hoje, fixada no começo; N = 2 para nas de ontem). No modo teste só
+    // entra, olha e diz o que faria (não escreve, não sai, não apaga).
     // A busca na lista é daqui; o resto (cada conversa, pausa, retomada, painel) é o mesmo caminho dos grupos por link.
 
     private var listOpts: ListaOpts? = null
@@ -2294,7 +2296,7 @@ class GroupJoinerService : AccessibilityService() {
     /**
      * Procura a próxima conversa (a última da lista que ainda não foi vista nesta rodada) e entra nela. O WhatsApp já foi aberto
      * pela tela do app. Logo antes de tocar na conversa avisa a tela (onListPicked), que registra e passa a esperar o resultado de
-     * sempre (onGroupProcessed). Sem conversa para tratar: onListEnded com "fim" (chegou em ontem/hoje), "tentar" (problema
+     * sempre (onGroupProcessed). Sem conversa para tratar: onListEnded com "fim" (chegou na data de corte), "tentar" (problema
      * passageiro) ou "pausar" (precisa de você).
      */
     fun listNext(pkg: String, done: Set<String>, seq: Long) {
@@ -2456,7 +2458,7 @@ class GroupJoinerService : AccessibilityService() {
         if (moveu && n < 400) scheduleList(320L) { listToBottom(n + 1) } else scheduleList(1_000L) { listPick() }
     }
 
-    /** Escolhe a conversa: a de baixo que ainda não foi vista. Se ela for de ontem ou de hoje, a rodada acabou. */
+    /** Escolhe a conversa: a de baixo que ainda não foi vista. Se ela for mais nova que a data de corte, a rodada acabou. */
     private fun listPick() {
         val root = rootInActiveWindow
         if (root == null || root.packageName?.toString() != listPkg) {
@@ -2471,17 +2473,25 @@ class GroupJoinerService : AccessibilityService() {
             return
         }
         setStep("lendo a lista de conversas")
+        val corte = ListaData.corte(listOpts ?: RunRuntime.lista)   // entram as conversas desta data e as mais antigas
         val linhas = readListRows(list).sortedByDescending { it.top }   // de baixo para cima
         for (r in linhas) {
             if (r.key in listDone || r.pinned || listIgnoredName(r.name)) continue
-            if (r.kind == DATE_UNKNOWN) {
+            val dia = if (r.kind == DATE_UNKNOWN) 0 else listDateYmd(r.date)
+            if (dia <= 0) {
                 if (listUnknownDate.isEmpty()) listUnknownDate = r.date
                 continue
             }
-            if (r.kind == DATE_TODAY || r.kind == DATE_YESTERDAY) {
+            if (dia > corte) {
+                // daqui para cima as conversas são mais novas que a data da rodada: ficam como estão
                 safeRecycle(list)
                 safeRecycle(root)
-                listEnd("cheguei nas conversas de " + (if (r.kind == DATE_TODAY) "hoje" else "ontem"), "fim")
+                val qual = when (r.kind) {
+                    DATE_TODAY -> "hoje"
+                    DATE_YESTERDAY -> "ontem"
+                    else -> ListaData.texto(dia)
+                }
+                listEnd("cheguei nas conversas de $qual (esta rodada ia até as de ${ListaData.texto(corte)})", "fim")
                 return
             }
             // a mais antiga que falta: entra nela
@@ -2585,21 +2595,93 @@ class GroupJoinerService : AccessibilityService() {
 
     private val reHora = Regex("""^\d{1,2}[:h]\d{2}(\s?[ap]\.?\s?m\.?)?$""")
     private val reData = Regex("""^(\d{1,2}/\d{1,2}(/\d{2,4})?|\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}-\d{1,2}-\d{2,4}|\d{4}-\d{1,2}-\d{1,2})$""")
-    private val diasSemana = setOf(
-        "segunda", "terca", "quarta", "quinta", "sexta", "segunda-feira", "terca-feira", "quarta-feira", "quinta-feira", "sexta-feira",
-        "sabado", "domingo", "seg", "ter", "qua", "qui", "sex", "sab", "dom",
-        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "mon", "tue", "wed", "thu", "fri", "sat", "sun"
-    )
+    // dia da semana como aparece na lista (sem acento) -> Calendar.SUNDAY..SATURDAY
+    private val diaDaSemana: Map<String, Int> = HashMap<String, Int>().apply {
+        fun poe(dia: Int, vararg nomes: String) { for (n in nomes) put(n, dia) }
+        poe(Calendar.SUNDAY, "domingo", "dom", "sunday", "sun")
+        poe(Calendar.MONDAY, "segunda", "segunda-feira", "seg", "monday", "mon")
+        poe(Calendar.TUESDAY, "terca", "terca-feira", "ter", "tuesday", "tue")
+        poe(Calendar.WEDNESDAY, "quarta", "quarta-feira", "qua", "wednesday", "wed")
+        poe(Calendar.THURSDAY, "quinta", "quinta-feira", "qui", "thursday", "thu")
+        poe(Calendar.FRIDAY, "sexta", "sexta-feira", "sex", "friday", "fri")
+        poe(Calendar.SATURDAY, "sabado", "sab", "saturday", "sat")
+    }
+
+    /** O texto da data da lista sem acento, sem espaço especial e sem o ponto do fim ("Sáb." -> "sab"). */
+    private fun listDateNorm(raw: String): String =
+        norm(raw).replace('\u00a0', ' ').replace('\u202f', ' ').trim().removeSuffix(".").trim()
 
     /** Data da lista: hora (hoje), "Ontem", dia da semana ou dd/mm/aaaa (mais antiga). */
     private fun listDateKind(raw: String): Int {
-        val t = norm(raw).replace(' ', ' ').replace(' ', ' ').trim().removeSuffix(".").trim()
+        val t = listDateNorm(raw)
         if (t.isEmpty()) return DATE_UNKNOWN
         if (t == "hoje" || t == "today" || reHora.matches(t)) return DATE_TODAY
         if (t == "ontem" || t == "yesterday") return DATE_YESTERDAY
-        if (t in diasSemana || reData.matches(t)) return DATE_OLD
+        if (diaDaSemana.containsKey(t) || reData.matches(t)) return DATE_OLD
         return DATE_UNKNOWN
     }
+
+    /**
+     * O dia de uma conversa da lista como aaaammdd, pelo relógio do celular: hora = hoje; "Ontem" = ontem; dia da semana = o
+     * último dia com esse nome (de 1 a 7 dias atrás); dd/mm/aaaa = a própria data, na ordem de data do celular.
+     * 0 = não deu para saber (a conversa é pulada, como antes).
+     */
+    private fun listDateYmd(raw: String): Int {
+        val hoje = Calendar.getInstance()
+        when (listDateKind(raw)) {
+            DATE_TODAY -> return ListaData.ymd(hoje)
+            DATE_YESTERDAY -> return ListaData.hojeMenos(1)
+            DATE_UNKNOWN -> return 0
+        }
+        val t = listDateNorm(raw)
+        val dow = diaDaSemana[t]
+        if (dow != null) {
+            val atras = (hoje.get(Calendar.DAY_OF_WEEK) - dow + 7) % 7
+            return ListaData.hojeMenos(if (atras == 0) 7 else atras)
+        }
+        val partes = t.split('/', '.', '-')
+        if (partes.size !in 2..3 || partes.any { it.isEmpty() || it.length > 4 || !it.all { c -> c in '0'..'9' } }) return 0
+        val n = partes.map { it.toInt() }
+        val hojeYmd = ListaData.ymd(hoje)
+        if (partes[0].length == 4) {   // aaaa-mm-dd
+            return if (n.size == 3) listValidYmd(n[0], n[1], n[2], hojeYmd) else 0
+        }
+        var ano = if (n.size == 3) n[2] else 0
+        if (n.size == 3 && partes[2].length <= 2) ano += 2000
+        // dia e mês na ordem do celular (no Brasil, dia primeiro); se não fechar (mês 13, data no futuro), tenta a outra ordem
+        val mesPrimeiro = listMonthFirst()
+        val a = listValidYmd(ano, if (mesPrimeiro) n[0] else n[1], if (mesPrimeiro) n[1] else n[0], hojeYmd)
+        if (a > 0) return a
+        return listValidYmd(ano, if (mesPrimeiro) n[1] else n[0], if (mesPrimeiro) n[0] else n[1], hojeYmd)
+    }
+
+    /** aaaammdd se a data existe e não passa de hoje (ano 0 = sem o ano: a mais recente que não passa de hoje); senão 0. */
+    private fun listValidYmd(anoIn: Int, mes: Int, dia: Int, hojeYmd: Int): Int {
+        if (mes !in 1..12 || dia !in 1..31) return 0
+        var ano = anoIn
+        if (ano == 0) {
+            ano = hojeYmd / 10000
+            if (ano * 10000 + mes * 100 + dia > hojeYmd) ano--
+        }
+        if (ano !in 2000..2100) return 0
+        return try {
+            val c = Calendar.getInstance()
+            c.clear()
+            c.isLenient = false
+            c.set(ano, mes - 1, dia)
+            c.timeInMillis   // 31/02 e parecidos dão erro aqui
+            val ymd = ano * 10000 + mes * 100 + dia
+            if (ymd > hojeYmd) 0 else ymd
+        } catch (e: Exception) { 0 }
+    }
+
+    /** A ordem da data no celular: true = mês primeiro (m/d/a, como nos EUA). No Brasil é dia primeiro. */
+    private fun listMonthFirst(): Boolean = try {
+        val o = android.text.format.DateFormat.getDateFormatOrder(applicationContext)
+        val iM = o.indexOf('M')
+        val iD = o.indexOf('d')
+        iM >= 0 && iD >= 0 && iM < iD
+    } catch (e: Exception) { false }
 
     /** Toca na linha da conversa (a linha mesma ou, se ela não for tocável, o primeiro pedaço tocável dela). */
     private fun clickRow(row: AccessibilityNodeInfo): Boolean {
