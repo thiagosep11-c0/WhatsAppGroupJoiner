@@ -2607,6 +2607,7 @@ class GroupJoinerService : AccessibilityService() {
     private var listAvisosDito = false      // já escrevi no Registro de que comunidade são estes Avisos
     private var listArquivar = false        // conversa de comunidade: arquiva se ela continuar na lista (ou se não deu para sair)
     private var listTocadaTop = -1          // onde (altura na tela) estava a linha tocada na lista (para arquivar a linha certa)
+    private var listAvisoRodape = ""        // o aviso de baixo da conversa que diz por que não dá para escrever (para o Registro)
 
     // A lista NÃO SOBE (o WhatsApp recusou rolar para cima; MOTO EDGE em 16/12: a rodada acabou com "cheguei no topo" ainda nas
     // conversas de 04/11). Daí em diante a próxima conversa sai da tela onde a anterior foi achada e, quando ali não sobra
@@ -2620,6 +2621,14 @@ class GroupJoinerService : AccessibilityService() {
     private var listJaNaFrente = false           // esta busca começou com o WhatsApp na frente (a lista ficou onde estava)
     private var listTopoNoInicio = false         // a descida do modo 1 começou no topo da lista
     private var listSubirTentou = 0              // tentativas seguidas de subir a lista que o WhatsApp recusou
+
+    // DATA FORA DE ORDEM (MOTO EDGE 17/12): o WhatsApp põe na linha a hora de um aviso ("Fulano entrou usando o link do grupo")
+    // sem mudar o lugar dela na lista, que segue a última mensagem de verdade; uma linha com 15:13 no meio das de 03/12 acabou a
+    // rodada. Vale o lugar: a linha com data mais nova que o corte entra se as conversas logo acima dela são antigas.
+    private val listPeloLugar = HashSet<String>()       // conversas que entram pelo lugar na lista (vale a rodada toda)
+    private var listEspiar: ListRow? = null             // a de cima da tela tinha data nova: subi uma tela para ver as de cima dela
+    private var listEspiada = ""                        // já subi para olhar acima desta conversa nesta busca (não sobe de novo)
+    private val listDescidaAcima = ArrayList<ListRow>() // descida do começo: as conversas já vistas acima da tela atual
 
     private val DATE_NONE = -2              // conversa sem data na lista (ex.: conversa limpa): conta como a mais antiga
     private val DATE_UNKNOWN = -1
@@ -2686,12 +2695,15 @@ class GroupJoinerService : AccessibilityService() {
             listTopNoted = false
             listSemSubir = false
             listFila.clear()
+            listPeloLugar.clear()
         }
         listModo = 0
         listAlvo = ""
         listRecomecos = 0
         listJaNaFrente = jaNaFrente
         listSubirTentou = 0
+        listEspiar = null
+        listEspiada = ""
         listTabNote = ""
         listChipNote = ""
         listTabTapped = false
@@ -2943,6 +2955,7 @@ class GroupJoinerService : AccessibilityService() {
             setStep("descendo a lista de conversas")
             listScrolls = 0
             listStill = 0
+            listDescidaAcima.clear()
         }
         val chats = listFindChats(root)
         if (chats == null) {
@@ -3082,37 +3095,89 @@ class GroupJoinerService : AccessibilityService() {
         val list = chats.node
         setStep("lendo a lista de conversas")
         val corte = ListaData.corte(listOpts ?: RunRuntime.lista)   // entram as conversas desta data e as mais antigas
-        val linhas = chats.rows.sortedByDescending { it.top }   // de baixo para cima
+        val ordem = chats.rows.sortedBy { it.top }   // de cima para baixo
+        val linhas = ordem.asReversed()   // de baixo para cima
+        val feitos = listFeitos()
+        // subi uma tela para ver as conversas logo acima de uma com data mais nova que o corte (ela era a de cima da tela)
+        val espiada = listEspiar
+        listEspiar = null
+        if (espiada != null && ordem.none { it.key == espiada.key }) {
+            // ela ficou embaixo, fora da tela: as de baixo desta tela são as que ficam logo acima dela na lista
+            val acima = listAcima(ordem, ordem.size, corte, feitos)
+            if (listDataForaDeOrdem(acima, corte) == true) {
+                // antiga pelo lugar: fica anotada (entra nela quando aparecer) e desce de volta até ela
+                listAnotarPeloLugar(espiada, acima, corte)
+                try { list.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) } catch (e: Exception) { }
+                safeRecycle(list)
+                safeRecycle(root)
+                scheduleList(900L) { listPick() }
+                return
+            }
+            listFimPelaData(
+                espiada, corte, if (acima.isEmpty()) "não há conversa acima dela" else "as conversas logo acima dela também são mais novas",
+                chats.footer, list, root
+            )
+            return
+        }
         for (r in linhas) {
             if (r.key in listDone || r.pinned || listIgnoredName(r.name)) continue
-            val dia = when (r.kind) {
-                DATE_UNKNOWN -> 0
-                DATE_NONE -> 1   // sem data (conversa limpa): conta como a mais antiga
-                else -> listDateYmd(r.date)
-            }
+            val dia = listDia(r)
             if (dia <= 0) {
                 if (listUnknownDate.isEmpty()) listUnknownDate = r.date
                 continue
             }
-            if (dia > corte) {
-                // ainda embaixo e sem o aviso do fim na tela: a lista pode ter parado de descer antes da hora; desce de novo (até 2 vezes)
-                if (listFirst && !chats.footer && listUps == 0 && listRedo < 2) {
-                    listRedo++
-                    safeRecycle(list)
-                    safeRecycle(root)
-                    scheduleList(2_000L) { listToBottom(0) }
+            if (dia > corte && r.key !in listPeloLugar) {
+                // já tratada nesta rodada e voltou com data nova (a hora do que o app fez nela, ex. a mensagem que ficou no
+                // lugar ou "Você saiu"): não trata de novo nem acaba a rodada por ela
+                if (r.name in feitos) continue
+                // mais nova que o corte: pode ser só a data fora de ordem (vale o lugar). Decide pelas conversas logo acima dela
+                val acima = listAcima(ordem, ordem.indexOf(r), corte, feitos)
+                val fora = listDataForaDeOrdem(acima, corte)
+                if (fora == false) {
+                    listFimPelaData(r, corte, "as conversas logo acima dela também são mais novas", chats.footer, list, root)
                     return
                 }
-                // daqui para cima as conversas são mais novas que a data da rodada: ficam como estão
-                safeRecycle(list)
-                safeRecycle(root)
-                val qual = when (r.kind) {
-                    DATE_TODAY -> "hoje"
-                    DATE_YESTERDAY -> "ontem"
-                    else -> ListaData.texto(dia)
+                if (fora == null) {
+                    // é a de cima da tela: sobe uma tela para ver as conversas acima dela (uma vez por conversa nesta busca)
+                    if (listEspiada != r.key) {
+                        val subiu = if (listUps < 120) {
+                            try { list.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) } catch (e: Exception) { false }
+                        } else false
+                        if (subiu) {
+                            listEspiada = r.key
+                            listEspiar = r
+                            listUps++
+                            listSubirTentou = 0
+                            safeRecycle(list)
+                            safeRecycle(root)
+                            scheduleList(900L) { listPick() }
+                            return
+                        }
+                        val noTopo = listUps >= 120 || listNoTopo(root, list)
+                        if (!noTopo && listSubirTentou < 1) {
+                            // pode ter sido na hora em que a lista ainda andava: lê a tela de novo e tenta mais uma vez
+                            listSubirTentou++
+                            safeRecycle(list)
+                            safeRecycle(root)
+                            scheduleList(1_200L) { listPick() }
+                            return
+                        }
+                        if (!noTopo) {
+                            // a lista não sobe: volta ao começo e desce anotando (ali as conversas de cima dela aparecem antes)
+                            listEspiada = r.key
+                            listNaoSobe(list, linhas)
+                            safeRecycle(list)
+                            safeRecycle(root)
+                            listVoltarAoComeco(corte)
+                            return
+                        }
+                        listFimPelaData(r, corte, "é a de cima da lista", chats.footer, list, root)
+                        return
+                    }
+                    listFimPelaData(r, corte, "não deu para ver as conversas acima dela", chats.footer, list, root)
+                    return
                 }
-                listEnd("cheguei nas conversas de $qual (esta rodada ia até as de ${ListaData.texto(corte)})", "fim")
-                return
+                listAnotarPeloLugar(r, acima, corte)   // antiga pelo lugar na lista: entra nela
             }
             // a mais antiga que falta: entra nela
             val act = MainActivity.instance
@@ -3191,21 +3256,106 @@ class GroupJoinerService : AccessibilityService() {
             listEnd("a lista acabou (cheguei no topo)", "fim")
             return
         }
-        // a lista não sobe: na 1ª vez da rodada o Registro conta como ela estava (para entender o que o WhatsApp fez)
-        if (!listSemSubir) {
-            listSemSubir = true
-            val pos = listPosicoes(list)
-            val total = try { list.collectionInfo?.rowCount ?: -1 } catch (e: Exception) { -1 }
-            RunLog.add(
-                applicationContext,
-                "📜 A lista não subiu (ações dela: ${listAcoes(list)}" +
-                    (if (pos != null) "; itens ${pos.first + 1}–${pos.last + 1}" + (if (total > 0) " de $total" else "") else "") +
-                    "; na tela ${linhas.size} conversas, ${linhas.count { it.key in listDone }} já vistas): volto ao começo dela e desço até a próxima"
-            )
-        }
+        listNaoSobe(list, linhas)
         safeRecycle(list)
         safeRecycle(root)
         listVoltarAoComeco(corte)
+    }
+
+    /** A lista não sobe: na 1ª vez da rodada o Registro conta como ela estava (para entender o que o WhatsApp fez). */
+    private fun listNaoSobe(list: AccessibilityNodeInfo, linhas: List<ListRow>) {
+        if (listSemSubir) return
+        listSemSubir = true
+        val pos = listPosicoes(list)
+        val total = try { list.collectionInfo?.rowCount ?: -1 } catch (e: Exception) { -1 }
+        RunLog.add(
+            applicationContext,
+            "📜 A lista não subiu (ações dela: ${listAcoes(list)}" +
+                (if (pos != null) "; itens ${pos.first + 1}–${pos.last + 1}" + (if (total > 0) " de $total" else "") else "") +
+                "; na tela ${linhas.size} conversas, ${linhas.count { it.key in listDone }} já vistas): volto ao começo dela e desço até a próxima"
+        )
+    }
+
+    /** O dia da conversa (aaaammdd) pela data da linha: sem data = 1 (conta como a mais antiga); 0 = data que não consegui ler. */
+    private fun listDia(r: ListRow): Int = when (r.kind) {
+        DATE_UNKNOWN -> 0
+        DATE_NONE -> 1
+        else -> listDateYmd(r.date)
+    }
+
+    /** Os nomes das conversas já tratadas nesta rodada (a chave de cada uma é "nome · data"). */
+    private fun listFeitos(): Set<String> = listDone.mapTo(HashSet()) { it.substringBeforeLast(" · ") }
+
+    /**
+     * As conversas logo acima da posição [i] de [ordem] (de cima para baixo), com o dia de cada uma: as mais perto primeiro,
+     * até 3. Não contam: fixadas, as que a rodada nunca mexe, as de data ilegível e as já tratadas nesta rodada ([feitos]) que
+     * voltaram com data mais nova que o corte (a hora do que o app fez nelas).
+     */
+    private fun listAcima(ordem: List<ListRow>, i: Int, corte: Int, feitos: Set<String>): List<Pair<ListRow, Int>> {
+        val out = ArrayList<Pair<ListRow, Int>>()
+        var k = minOf(i, ordem.size) - 1
+        while (k >= 0 && out.size < 3) {
+            val o = ordem[k]
+            k--
+            if (o.pinned || listIgnoredName(o.name)) continue
+            val d = listDia(o)
+            if (d <= 0 || (d > corte && o.name in feitos)) continue
+            out.add(o to d)
+        }
+        return out
+    }
+
+    /**
+     * Data fora de ordem? A linha mostra uma data mais nova que o corte, mas a lista segue a última mensagem de verdade e o
+     * WhatsApp põe na linha a hora de avisos ("Fulano entrou usando o link do grupo") sem mudar o lugar dela. true = a maioria
+     * das conversas logo acima dela ([acima]) é do corte ou mais antiga: ela é antiga pelo lugar e entra na rodada; false = as de
+     * cima também são mais novas (chegou nas conversas novas); null = não há conversa acima dela para comparar. Empate: vale a
+     * mais perto.
+     */
+    private fun listDataForaDeOrdem(acima: List<Pair<ListRow, Int>>, corte: Int): Boolean? {
+        if (acima.isEmpty()) return null
+        val antigas = acima.count { it.second <= corte }
+        val novas = acima.size - antigas
+        return if (antigas != novas) antigas > novas else acima[0].second <= corte
+    }
+
+    /** A conversa entra pelo lugar na lista (data fora de ordem): fica anotada na rodada e o Registro conta uma vez. */
+    private fun listAnotarPeloLugar(r: ListRow, acima: List<Pair<ListRow, Int>>, corte: Int) {
+        if (!listPeloLugar.add(r.key)) return
+        val perto = acima.firstOrNull { it.second <= corte }
+        val entre = when {
+            perto == null -> "conversas mais antigas"
+            perto.first.kind == DATE_NONE -> "conversas sem data"
+            else -> "conversas de " + ListaData.texto(perto.second)
+        }
+        RunLog.add(
+            applicationContext,
+            ("📜 Data fora de ordem: \"${r.name.take(40)}\" mostra ${r.date.take(12)}, mas está entre $entre: entra na rodada (vale o lugar na lista)").take(220)
+        )
+    }
+
+    /**
+     * Chegou nas conversas mais novas que a data da rodada ([r] e as de cima dela): a rodada acabou. Na 1ª conversa, sem o aviso
+     * do fim da lista na tela, a lista pode ter parado de descer antes da hora: desce de novo (até 2 vezes).
+     */
+    private fun listFimPelaData(
+        r: ListRow, corte: Int, porque: String, rodape: Boolean, list: AccessibilityNodeInfo, root: AccessibilityNodeInfo
+    ) {
+        safeRecycle(list)
+        safeRecycle(root)
+        if (listFirst && !rodape && listUps == 0 && listRedo < 2) {
+            listRedo++
+            scheduleList(2_000L) { listToBottom(0) }
+            return
+        }
+        // daqui para cima as conversas são mais novas que a data da rodada: ficam como estão
+        val qual = when (r.kind) {
+            DATE_TODAY -> "hoje"
+            DATE_YESTERDAY -> "ontem"
+            else -> ListaData.texto(listDia(r))
+        }
+        RunLog.add(applicationContext, ("📜 Fim pela data: \"${r.name.take(40)}\" mostra ${r.date.take(12)} e $porque").take(220))
+        listEnd("cheguei nas conversas de $qual (esta rodada ia até as de ${ListaData.texto(corte)})", "fim")
     }
 
     /**
@@ -3248,22 +3398,34 @@ class GroupJoinerService : AccessibilityService() {
     private fun listModoTela(rows: List<ListRow>): Boolean {
         val corte = ListaData.corte(listOpts ?: RunRuntime.lista)
         val tela = rows.sortedBy { it.top }
-        val faltam = tela.filter { listFalta(it, corte) }
+        // para a data fora de ordem contam também as conversas das telas anteriores (as que ficaram acima desta)
+        val chaves = tela.mapTo(HashSet()) { it.key }
+        val antes = listDescidaAcima.filter { it.key !in chaves }
+        val ordem = antes + tela
+        val feitos = listFeitos()
+        val faltam = tela.filterIndexed { i, r -> listFalta(r, corte, ordem, antes.size + i, feitos) }
+        listDescidaAcima.clear()
+        listDescidaAcima.addAll(ordem.takeLast(30))
         if (listModo == 1) for (r in faltam) if (r.key !in listFila && listFila.size < 600) listFila.add(r.key)
         if (listModo == 2 && tela.any { it.key == listAlvo }) return true
         val ultima = faltam.lastOrNull() ?: return false
         return tela.any { it.top > ultima.top && it.key in listDone }
     }
 
-    /** A conversa ainda falta nesta rodada (as mesmas regras de listPick): não vista, não fixada e com data até o corte. */
-    private fun listFalta(r: ListRow, corte: Int): Boolean {
+    /**
+     * A conversa ainda falta nesta rodada (as mesmas regras de listPick): não vista, não fixada e com data até o corte, ou mais
+     * nova mas antiga pelo lugar na lista (data fora de ordem: as de cima dela em [ordem], antes da posição [i], são antigas).
+     */
+    private fun listFalta(r: ListRow, corte: Int, ordem: List<ListRow>, i: Int, feitos: Set<String>): Boolean {
         if (r.key in listDone || r.pinned || listIgnoredName(r.name)) return false
-        val dia = when (r.kind) {
-            DATE_UNKNOWN -> 0
-            DATE_NONE -> 1
-            else -> listDateYmd(r.date)
-        }
-        return dia in 1..corte
+        val dia = listDia(r)
+        if (dia <= 0) return false
+        if (dia <= corte || r.key in listPeloLugar) return true
+        if (r.name in feitos) return false   // já tratada nesta rodada (a data nova é do que o app fez nela)
+        val acima = listAcima(ordem, i, corte, feitos)
+        if (listDataForaDeOrdem(acima, corte) != true) return false
+        listAnotarPeloLugar(r, acima, corte)
+        return true
     }
 
     /**
@@ -3590,7 +3752,8 @@ class GroupJoinerService : AccessibilityService() {
 
     /** O que aparece embaixo da conversa, fora das mensagens: avisos de "não dá para escrever", o botão de excluir e os textos. */
     private class Rodape(
-        val fora: Boolean, val admin: Boolean, val excluir: AccessibilityNodeInfo?, val textos: List<String>, val desativada: Boolean
+        val fora: Boolean, val admin: Boolean, val excluir: AccessibilityNodeInfo?, val textos: List<String>, val desativada: Boolean,
+        val adminCom: Boolean, val aviso: String
     )
 
     private fun listBottom(root: AccessibilityNodeInfo): Rodape {
@@ -3598,7 +3761,9 @@ class GroupJoinerService : AccessibilityService() {
         val b = Rect()
         var fora = false
         var admin = false
+        var adminCom = false
         var desativada = false
+        var aviso = ""
         var excluir: AccessibilityNodeInfo? = null
         val textos = mutableListOf<String>()
         val q = ArrayDeque<AccessibilityNodeInfo>()
@@ -3616,9 +3781,18 @@ class GroupJoinerService : AccessibilityService() {
                     node.getBoundsInScreen(b)
                     if (b.top > altura * 0.55) {
                         val t = norm("$tx $dx").replace('’', '\'')
-                        if (frasesForaDoGrupo.any { t.contains(it) }) fora = true
-                        if (frasesSoAdmin.any { t.contains(it) }) admin = true
-                        if (frasesDesativada.any { t.contains(it) }) desativada = true
+                        val f = frasesForaDoGrupo.any { t.contains(it) }
+                        val a = frasesSoAdmin.any { t.contains(it) }
+                        val d = frasesDesativada.any { t.contains(it) }
+                        if (f) fora = true
+                        if (a) {
+                            admin = true
+                            // "Só administradores da COMUNIDADE podem enviar": são os Avisos de uma comunidade, mesmo que a linha da
+                            // lista tenha o nome da comunidade (MOTO EDGE 17/12: ficava como pulada)
+                            if (t.contains("comunidade") || t.contains("community")) adminCom = true
+                        }
+                        if (d) desativada = true
+                        if ((f || a || d) && aviso.isEmpty()) aviso = tx.ifEmpty { dx }
                         if (excluir == null && (norm(tx) in txtExcluirNaConversa || norm(dx) in txtExcluirNaConversa)) excluir = node
                         // textos para o Registro (o campo de digitar fica de fora: pode ter um rascunho)
                         val mostra = tx.ifEmpty { dx }
@@ -3628,16 +3802,18 @@ class GroupJoinerService : AccessibilityService() {
                 for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
             }
         } catch (e: Exception) { }
-        return Rodape(fora, admin, excluir, textos, desativada)
+        return Rodape(fora, admin, excluir, textos, desativada, adminCom, aviso)
     }
 
     /**
-     * Dá para escrever nesta conversa? "admin" = só admin envia; "fora" = não é mais participante; "desativada" = comunidade
-     * desativada (não dá para escrever nem sair); "" = dá (ou ainda não sei).
+     * Dá para escrever nesta conversa? "admin" = só admin envia; "admin_com" = só os admins da comunidade (Avisos de uma
+     * comunidade); "fora" = não é mais participante; "desativada" = comunidade desativada (não dá para escrever nem sair);
+     * "" = dá (ou ainda não sei). O aviso de baixo fica em listAvisoRodape (para o Registro).
      */
     private fun listCantWrite(root: AccessibilityNodeInfo): String {
         val r = listBottom(root)
         safeRecycle(r.excluir)
+        listAvisoRodape = r.aviso
         // botão de excluir embaixo e nenhum campo de digitar: grupo de que já saiu (o WhatsApp só deixa excluir depois de sair)
         if (r.fora || (r.excluir != null && findChatInput(root) == null)) return "fora"
         if (r.desativada) {
@@ -3645,7 +3821,7 @@ class GroupJoinerService : AccessibilityService() {
             if (campo == null) return "desativada"
             safeRecycle(campo)
         }
-        if (r.admin) return "admin"
+        if (r.admin) return if (r.adminCom) "admin_com" else "admin"
         val desligado = findDisabledInput(root)
         if (desligado != null) {
             safeRecycle(desligado)
@@ -3750,9 +3926,11 @@ class GroupJoinerService : AccessibilityService() {
             val porque = when (semEnvio) {
                 "fora" -> "não é mais participante"
                 "desativada" -> "comunidade desativada"
+                "admin_com" -> "só os admins da comunidade enviam"
                 else -> "só admin envia"
             }
-            RunLog.add(applicationContext, "🔎 Não dá para escrever aqui ($porque)")
+            val aviso = if (listAvisoRodape.isNotEmpty()) ": \"${listAvisoRodape.take(70)}\"" else ""
+            RunLog.add(applicationContext, "🔎 Não dá para escrever aqui ($porque$aviso)")
             if (!o.leave) return "admin_only"   // sair desligado (no teste também): só pula
             if (semEnvio == "fora") {
                 // grupo de que já saiu: o WhatsApp mostra o botão de excluir na própria conversa; é só tocar nele e confirmar
@@ -3773,7 +3951,8 @@ class GroupJoinerService : AccessibilityService() {
                 listArquivar = true
                 return "arch"
             }
-            if (listAvisos) listArquivar = true   // Avisos: se não der para sair da comunidade, arquiva
+            // Avisos (também os que aparecem na lista com o nome da comunidade): se não der para sair da comunidade, arquiva
+            if (listAvisos || semEnvio == "admin_com") listArquivar = true
             listInfoStart(INFO_SAIR)
             return "typing"
         }
@@ -3982,7 +4161,13 @@ class GroupJoinerService : AccessibilityService() {
             else -> ""
         }
         listKind = tipo
-        RunLog.add(applicationContext, if (tipo.isEmpty()) "🔎 Não reconheci o tipo (pela tela de dados)" else "🔎 É ${listKindText(tipo)} (pela tela de dados)")
+        // o aviso de baixo falava da comunidade, mas a tela de dados é de grupo: é um grupo (não arquiva por ser de comunidade)
+        if (tipo == "group" && !listAvisos) listArquivar = false
+        RunLog.add(
+            applicationContext,
+            if (tipo.isEmpty()) ("🔎 Não reconheci o tipo (pela tela de dados) · na tela: " + listScreenTexts()).take(220)
+            else "🔎 É ${listKindText(tipo)} (pela tela de dados)"
+        )
         if (objetivo == INFO_TIPO) {
             if (tipo == "" || tipo == "broadcast") {
                 safeFinish("skip_other")
@@ -3995,6 +4180,8 @@ class GroupJoinerService : AccessibilityService() {
         }
         val o = listOpts
         when {
+            // Avisos de comunidade sem a opção de sair: no teste diz que arquivaria (de verdade, listReport arquiva)
+            tipo == "" && listArquivar && o?.test == true -> safeFinish("t_archive")
             tipo != "community" && tipo != "group" -> safeFinish("skip_other")   // pessoa ou transmissão sem campo: não mexe
             o == null -> safeFinish("error")
             !o.leave -> safeFinish("admin_only")
