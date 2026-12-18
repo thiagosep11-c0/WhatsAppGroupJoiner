@@ -368,6 +368,8 @@ object PanelClient {
                         .put("leftC", feitos.count { it == "left_community" || it == "left_archived" || it == "t_leavec" || it == "archived_community" || it == "t_archive" })
                         .put("arch", feitos.count { it == "archived_community" || it == "t_archive" })
                         .put("archL", feitos.count { it == "left_archived" })
+                        // app 1.0.85: conversas de números que não estão no WhatsApp, apagadas (no teste: as que apagaria)
+                        .put("delP", feitos.count { it == "deleted_chat" || it == "t_delchat" })
                         .put("skipped", feitos.count { it == "skip_person" || it == "skip_other" || it == "admin_only" })
                         .put("fail", feitos.count { it == "error" || it == "error_env" || it == "invalid" })
                 )

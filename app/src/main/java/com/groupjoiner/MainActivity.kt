@@ -1177,12 +1177,14 @@ class MainActivity : AppCompatActivity() {
             partes.add("sairia de " + q(c("t_leave"), "grupo", "grupos") + " e " + q(c("t_leavec"), "comunidade", "comunidades"))
             if (c("t_delete") > 0) partes.add("excluiria " + q(c("t_delete"), "grupo de que já saiu", "grupos de que já saiu"))
             if (c("t_archive") > 0) partes.add("arquivaria " + q(c("t_archive"), "comunidade", "comunidades"))
+            if (c("t_delchat") > 0) partes.add("apagaria " + q(c("t_delchat"), "conversa de número fora do WhatsApp", "conversas de números fora do WhatsApp"))
         } else {
             partes.add("💬 " + q(c("message_sent"), "grupo", "grupos"))
             partes.add("🙋 " + q(c("asked"), "pessoa", "pessoas"))
             partes.add("🚪 saiu de " + q(c("left_group"), "grupo", "grupos") + " e " + q(c("left_community", "left_archived"), "comunidade", "comunidades"))
             if (c("deleted_group") > 0) partes.add("🗑️ excluiu " + q(c("deleted_group"), "grupo de que já tinha saído", "grupos de que já tinha saído"))
             if (c("archived_community", "left_archived") > 0) partes.add("📦 arquivou " + q(c("archived_community", "left_archived"), "comunidade", "comunidades"))
+            if (c("deleted_chat") > 0) partes.add("🗑️ apagou " + q(c("deleted_chat"), "conversa de número fora do WhatsApp", "conversas de números fora do WhatsApp"))
         }
         partes.add("⏭ " + q(c("skip_person", "skip_other", "admin_only"), "pulada", "puladas"))
         partes.add("❌ " + q(c("error", "error_env", "invalid"), "falha", "falhas"))
@@ -1781,7 +1783,7 @@ class MainActivity : AppCompatActivity() {
         addToHistory(key, status)
         if (status in setOf(
             "message_sent", "asked", "left_group", "left_community", "deleted_group", "archived_community", "left_archived", "admin_only", "t_send",
-            "t_ask", "t_leave", "t_leavec", "t_delete", "t_archive"
+            "t_ask", "t_leave", "t_leavec", "t_delete", "t_archive", "deleted_chat", "t_delchat"
         )) {
             WaHealth.set(this, selectedPackage, WaHealth.OK)
         }
@@ -1806,7 +1808,7 @@ class MainActivity : AppCompatActivity() {
         // depois de enviar, a pausa de sempre entre grupos (Config); sair, testar ou pular não precisa esperar
         when (status) {
             "message_sent", "asked" -> scheduleNext()
-            "left_group", "left_community", "deleted_group", "archived_community", "left_archived" -> scheduleNext(pausaMs = 3_000L)
+            "left_group", "left_community", "deleted_group", "archived_community", "left_archived", "deleted_chat" -> scheduleNext(pausaMs = 3_000L)
             else -> scheduleNext(pausaMs = 2_000L)
         }
     }

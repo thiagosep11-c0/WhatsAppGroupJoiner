@@ -324,6 +324,14 @@ class GroupJoinerService : AccessibilityService() {
     /** Chegou na lista de conversas: entrega o resultado direto à tela do app, sem trazer o app para a frente. */
     private fun listReport(status: String) {
         if (hasReturned) return
+        // número que não está no WhatsApp: apaga a conversa (segurando a linha na lista) antes de entregar o resultado
+        if (listApagarConversa) {
+            listApagarConversa = false
+            if (status == "del_chat" && listOpts?.test != true) {
+                apagarStart()
+                return
+            }
+        }
         // comunidade: se ela continuou na lista (erro do WhatsApp) ou se não deu para sair, arquiva antes de entregar o resultado
         if (listArquivar && listOpts?.test != true && status in setOf("left_community", "arch", "skip_other", "admin_only")) {
             listArquivar = false
@@ -2608,6 +2616,7 @@ class GroupJoinerService : AccessibilityService() {
     private var listArquivar = false        // conversa de comunidade: arquiva se ela continuar na lista (ou se não deu para sair)
     private var listTocadaTop = -1          // onde (altura na tela) estava a linha tocada na lista (para arquivar a linha certa)
     private var listAvisoRodape = ""        // o aviso de baixo da conversa que diz por que não dá para escrever (para o Registro)
+    private var listApagarConversa = false  // número que não está no WhatsApp: apaga a conversa na volta para a lista
 
     // A lista NÃO SOBE (o WhatsApp recusou rolar para cima; MOTO EDGE em 16/12: a rodada acabou com "cheguei no topo" ainda nas
     // conversas de 04/11). Daí em diante a próxima conversa sai da tela onde a anterior foi achada e, quando ali não sobra
@@ -2686,6 +2695,7 @@ class GroupJoinerService : AccessibilityService() {
         listAvisos = false
         listAvisosDito = false
         listArquivar = false
+        listApagarConversa = false
         listScrolls = 0
         listStill = 0
         listBottomKey = ""
@@ -3204,6 +3214,7 @@ class GroupJoinerService : AccessibilityService() {
             listAvisos = comEhAvisos(r.name)
             listAvisosDito = false
             listArquivar = false
+            listApagarConversa = false
             listTocadaTop = r.top
             comOks = 0
             RunRuntime.listComFalha = false
@@ -3749,11 +3760,18 @@ class GroupJoinerService : AccessibilityService() {
     )
     // o botão que o WhatsApp mostra embaixo da conversa de um grupo de que você já saiu
     private val txtExcluirNaConversa = setOf("excluir grupo", "apagar grupo", "delete group", "excluir", "apagar", "delete")
+    // número que não está no WhatsApp: no lugar do campo de digitar, o convite (MOTO EDGE 17/12: "Convide essa pessoa para o
+    // WhatsApp"; dava falha toda rodada). O dono pediu: apagar a conversa
+    private val frasesSemWhatsApp = listOf(
+        "convide essa pessoa para o whatsapp", "convide esta pessoa para o whatsapp", "convidar para o whatsapp",
+        "nao esta no whatsapp", "nao usa o whatsapp", "invite this person to whatsapp", "invite to whatsapp", "isn't on whatsapp",
+        "not on whatsapp"
+    )
 
     /** O que aparece embaixo da conversa, fora das mensagens: avisos de "não dá para escrever", o botão de excluir e os textos. */
     private class Rodape(
         val fora: Boolean, val admin: Boolean, val excluir: AccessibilityNodeInfo?, val textos: List<String>, val desativada: Boolean,
-        val adminCom: Boolean, val aviso: String
+        val adminCom: Boolean, val aviso: String, val semWhats: Boolean
     )
 
     private fun listBottom(root: AccessibilityNodeInfo): Rodape {
@@ -3763,6 +3781,7 @@ class GroupJoinerService : AccessibilityService() {
         var admin = false
         var adminCom = false
         var desativada = false
+        var semWhats = false
         var aviso = ""
         var excluir: AccessibilityNodeInfo? = null
         val textos = mutableListOf<String>()
@@ -3784,7 +3803,9 @@ class GroupJoinerService : AccessibilityService() {
                         val f = frasesForaDoGrupo.any { t.contains(it) }
                         val a = frasesSoAdmin.any { t.contains(it) }
                         val d = frasesDesativada.any { t.contains(it) }
+                        val w = frasesSemWhatsApp.any { t.contains(it) }
                         if (f) fora = true
+                        if (w) semWhats = true
                         if (a) {
                             admin = true
                             // "Só administradores da COMUNIDADE podem enviar": são os Avisos de uma comunidade, mesmo que a linha da
@@ -3792,7 +3813,7 @@ class GroupJoinerService : AccessibilityService() {
                             if (t.contains("comunidade") || t.contains("community")) adminCom = true
                         }
                         if (d) desativada = true
-                        if ((f || a || d) && aviso.isEmpty()) aviso = tx.ifEmpty { dx }
+                        if ((f || a || d || w) && aviso.isEmpty()) aviso = tx.ifEmpty { dx }
                         if (excluir == null && (norm(tx) in txtExcluirNaConversa || norm(dx) in txtExcluirNaConversa)) excluir = node
                         // textos para o Registro (o campo de digitar fica de fora: pode ter um rascunho)
                         val mostra = tx.ifEmpty { dx }
@@ -3802,18 +3823,24 @@ class GroupJoinerService : AccessibilityService() {
                 for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
             }
         } catch (e: Exception) { }
-        return Rodape(fora, admin, excluir, textos, desativada, adminCom, aviso)
+        return Rodape(fora, admin, excluir, textos, desativada, adminCom, aviso, semWhats)
     }
 
     /**
      * Dá para escrever nesta conversa? "admin" = só admin envia; "admin_com" = só os admins da comunidade (Avisos de uma
      * comunidade); "fora" = não é mais participante; "desativada" = comunidade desativada (não dá para escrever nem sair);
-     * "" = dá (ou ainda não sei). O aviso de baixo fica em listAvisoRodape (para o Registro).
+     * "sem_whats" = número que não está no WhatsApp (o convite no lugar do campo de digitar); "" = dá (ou ainda não sei). O aviso de
+     * baixo fica em listAvisoRodape (para o Registro).
      */
     private fun listCantWrite(root: AccessibilityNodeInfo): String {
         val r = listBottom(root)
         safeRecycle(r.excluir)
         listAvisoRodape = r.aviso
+        if (r.semWhats) {
+            val campo = findChatInput(root)
+            if (campo == null) return "sem_whats"
+            safeRecycle(campo)
+        }
         // botão de excluir embaixo e nenhum campo de digitar: grupo de que já saiu (o WhatsApp só deixa excluir depois de sair)
         if (r.fora || (r.excluir != null && findChatInput(root) == null)) return "fora"
         if (r.desativada) {
@@ -3920,6 +3947,19 @@ class GroupJoinerService : AccessibilityService() {
             RunLog.add(applicationContext, "🔎 Avisos da comunidade" + (if (listTopo.isNotEmpty()) " \"${listTopo.take(60)}\"" else ""))
         }
         val semEnvio = listCantWrite(root)
+        if (semEnvio == "sem_whats") {
+            // número que não está no WhatsApp: não dá para mandar nada e, sem apagar, dava falha toda rodada. O dono pediu (17/12):
+            // apagar a conversa. Apaga pela LISTA (segura a linha > Apagar > confirmar), na volta para ela; no teste só diz
+            val o = listOpts ?: return "error"
+            RunLog.add(
+                applicationContext,
+                ("🔎 Este número não está no WhatsApp" + (if (listAvisoRodape.isNotEmpty()) " (\"${listAvisoRodape.take(70)}\")" else "") +
+                    (if (o.test) "" else ": apago a conversa")).take(220)
+            )
+            if (o.test) return "t_delchat"
+            listApagarConversa = true
+            return "del_chat"
+        }
         if (semEnvio.isNotEmpty()) {
             // não dá para escrever: grupo só de admin, avisos de comunidade, grupo de que já saiu ou comunidade desativada
             val o = listOpts ?: return "error"
@@ -4487,6 +4527,7 @@ class GroupJoinerService : AccessibilityService() {
     )
     private val txtMaisOpcoes = setOf("mais opcoes", "more options")
     private val txtArquivar = setOf("arquivar", "archive", "arquivar conversa", "archive chat", "arquivar comunidade", "archive community")
+    private val txtApagarConversa = setOf("apagar", "apagar conversa", "excluir", "excluir conversa", "delete", "delete chat")
     private val txtOk = setOf("ok", "entendi", "got it")
     private val btApagarCom = setOf(
         "apagar", "excluir", "delete", "apagar comunidade", "excluir comunidade", "delete community", "apagar conversa",
@@ -4999,6 +5040,13 @@ class GroupJoinerService : AccessibilityService() {
 
     /** "arch" que não se resolveu (não saiu nem arquivou) = falha, marcada como de comunidade (não conta para a pausa das 5). */
     private fun comFalhaStatus(status: String): String {
+        if (status == "del_chat") {
+            // número fora do WhatsApp que não chegou a ser apagado (não voltou para a lista): falha, mas a conversa foi reconhecida
+            listApagarConversa = false
+            RunLog.add(applicationContext, "⚠ Não apaguei a conversa do número fora do WhatsApp (não voltei para a lista de conversas)")
+            RunRuntime.listComFalha = true
+            return "error"
+        }
         if (status != "arch") return status
         RunRuntime.listComFalha = true
         return "error"
@@ -5048,6 +5096,157 @@ class GroupJoinerService : AccessibilityService() {
                 val d = norm(node.contentDescription?.toString() ?: "").trim()
                 val t = norm(node.text?.toString() ?: "").trim()
                 if ((d in txtArquivar || t in txtArquivar) && node.isVisibleToUser) return node
+                for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
+            }
+        } catch (e: Exception) { }
+        return null
+    }
+
+    // ---------------- Número que não está no WhatsApp: apaga a conversa pela lista (pedido do dono em 17/12) ----------------
+    // Na conversa, o WhatsApp mostra "Convide essa pessoa para o WhatsApp" no lugar do campo de digitar. De volta na lista: segura
+    // a linha dela (seleciona), toca em Apagar na barra de cima, confirma na janelinha ("Apagar conversa") e confere que a linha
+    // sumiu. Se algo não aparecer: fecha a janelinha, tira a seleção e fica como falha (não conta para a pausa das 5).
+
+    private val apagarBarra = Rect()   // onde estava o Apagar da barra de cima (a confirmação é OUTRO botão)
+
+    private fun apagarStart() {
+        setStep("apagando a conversa")
+        val root = rootInActiveWindow
+        val chats = if (root != null && isTargetRoot(root)) listFindChats(root) else null
+        val cand = comCandidatas(chats?.rows, "del_chat")
+        comAntes = cand.size
+        val alvo = comLinhaAlvo(cand)
+        val row = if (chats != null && alvo != null) (try { chats.node.getChild(alvo.idx) } catch (e: Exception) { null }) else null
+        safeRecycle(chats?.node)
+        safeRecycle(root)
+        if (row == null) {
+            apagarFim("não achei a linha dela na lista")
+            return
+        }
+        val ok = longClickRow(row)
+        safeRecycle(row)
+        if (!ok) {
+            apagarFim("não consegui segurar a linha dela")
+            return
+        }
+        handler.postDelayed({ apagarToque(0) }, 1_000L)
+    }
+
+    private fun apagarToque(n: Int) {
+        val root = rootInActiveWindow
+        val bt = if (root != null && isTargetRoot(root)) apagarAcharBotao(root) else null
+        safeRecycle(root)
+        if (bt == null) {
+            if (n < 2) {
+                handler.postDelayed({ apagarToque(n + 1) }, 700L)
+                return
+            }
+            apagarDesfazer(0) { apagarFim("o botão Apagar não apareceu") }
+            return
+        }
+        bt.getBoundsInScreen(apagarBarra)
+        val ok = clickWithAncestors(bt)
+        safeRecycle(bt)
+        if (!ok) {
+            apagarDesfazer(0) { apagarFim("não consegui tocar em Apagar") }
+            return
+        }
+        RunLog.add(applicationContext, "👆 Toque (lista): Apagar (com a conversa selecionada)")
+        handler.postDelayed({ apagarConfirmar(0) }, 1_200L)
+    }
+
+    private fun apagarConfirmar(n: Int) {
+        val bt = listFindDialogButton(btApagar, apagarBarra)
+        if (bt == null) {
+            if (n < 4) {
+                handler.postDelayed({ apagarConfirmar(n + 1) }, 800L)
+                return
+            }
+            val tela = listScreenTexts()
+            apagarDesfazer(0) { apagarFim("não achei o botão de confirmar; na tela: $tela") }
+            return
+        }
+        val ok = clickWithAncestors(bt)
+        safeRecycle(bt)
+        if (!ok) {
+            apagarDesfazer(0) { apagarFim("não consegui tocar em confirmar") }
+            return
+        }
+        RunLog.add(applicationContext, "👆 Toque (lista): confirmar (apagar a conversa)")
+        handler.postDelayed({ apagarConferir(0) }, 1_500L)
+    }
+
+    /** Apagou = uma linha "dela" a menos na tela (a lista não rola: as outras ficam onde estavam). */
+    private fun apagarConferir(n: Int) {
+        val root = rootInActiveWindow
+        var ainda = true          // ainda não deu para ver que ela sumiu
+        var semLista = true       // não consegui ler a lista
+        if (root != null && isTargetRoot(root) && !listSelectionMode(root) && !comBarraSelecao(root)) {
+            val chats = listFindChats(root)
+            if (chats != null) {
+                semLista = false
+                ainda = comCandidatas(chats.rows, "del_chat").size >= comAntes
+            }
+            safeRecycle(chats?.node)
+        }
+        safeRecycle(root)
+        if (ainda && n < 2) {
+            handler.postDelayed({ apagarConferir(n + 1) }, 1_000L)
+            return
+        }
+        if (ainda) {
+            apagarDesfazer(0) { apagarFim(if (semLista) "não consegui ler a lista depois de confirmar" else "ela continuou na lista depois de confirmar") }
+            return
+        }
+        RunLog.add(applicationContext, "🗑️ Apaguei a conversa (o número não está no WhatsApp)")
+        listReport("deleted_chat")
+    }
+
+    /**
+     * Desiste de apagar: fecha a janelinha (se abriu) e tira a seleção da linha, até 2 toques em Voltar e só com o WhatsApp na
+     * frente e fora da lista normal (Voltar na lista normal fecharia o WhatsApp). Depois segue com [depois].
+     */
+    private fun apagarDesfazer(n: Int, depois: () -> Unit) {
+        val root = rootInActiveWindow
+        var voltar = false
+        if (root != null && isTargetRoot(root)) {
+            if (listSelectionMode(root) || comBarraSelecao(root)) voltar = true   // a linha continua selecionada
+            else {
+                val chats = listFindChats(root)
+                voltar = chats == null   // não é a lista: a janelinha de apagar na frente
+                safeRecycle(chats?.node)
+            }
+        }
+        safeRecycle(root)
+        if (voltar && n < 2) {
+            try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (e: Exception) { }
+            handler.postDelayed({ apagarDesfazer(n + 1, depois) }, 800L)
+            return
+        }
+        depois()
+    }
+
+    /** Não apagou: diz por quê e fica como falha (a conversa foi reconhecida: não conta para a pausa das 5). */
+    private fun apagarFim(problema: String) {
+        RunLog.add(applicationContext, ("⚠ Não consegui apagar a conversa ($problema)").take(220))
+        RunRuntime.listComFalha = true
+        listReport("error")
+    }
+
+    /** O Apagar da barra de cima (aparece com uma conversa selecionada). Nunca algo de dentro da lista. */
+    private fun apagarAcharBotao(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var n = 0
+        try {
+            while (q.isNotEmpty() && n < 400) {
+                val node = q.removeFirst()
+                n++
+                val cls = node.className?.toString() ?: ""
+                if (cls.contains("RecyclerView") || cls.contains("ListView")) continue
+                val d = norm(node.contentDescription?.toString() ?: "").trim()
+                val t = norm(node.text?.toString() ?: "").trim()
+                if ((d in txtApagarConversa || t in txtApagarConversa) && node.isVisibleToUser) return node
                 for (i in 0 until node.childCount) node.getChild(i)?.let { q.add(it) }
             }
         } catch (e: Exception) { }
